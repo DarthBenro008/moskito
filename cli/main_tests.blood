@@ -81,3 +81,48 @@ test "upgrade replaces the framework and nothing else" {
         assert again.edits.len() == 1
     }
 }
+
+fn cf_fixture(driver: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("checkout")?
+    std.sys.Fs.create_dir("checkout/cloudflare")?
+    for f in ["package.blood", "http.blood", "host.blood", "db.blood", "worker.mjs", "build.sh"] {
+        std.sys.write_text("checkout/cloudflare/$f", "// $f\n")?
+    }
+    std.sys.Fs.create_dir("app")?
+    std.sys.write_text("workspace.blood", "Workspace {\n    members: [\"app\", \"moskito\", \"web\"]\n}\n")?
+    std.sys.write_text("app/package.blood", driver)?
+    let mig = if driver == "" { "" } else { "pub fn migrations(_d: sql.Dialect) -> Vec<sql.Migration> { [] }\n" }
+    std.sys.write_text(MAIN, "pub bundle App = {}\npub fn web() {}\n$mig@config.Config(env: \"DATABASE_PATH\") database_path: str = \"my_app.db\",\n")?
+}
+
+test "generate cloudflare previews and writes sqlite and stateless workers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        cf_fixture("\"sql.sqlite\"")?
+        let before = read("workspace.blood")?
+        let dry = run(["generate", "cloudflare", "--moskito", "checkout", "--dry-run"])?
+        assert dry.dry_run && dry.create.contains("worker/cloudflare/db.blood") && !present("worker")?
+        assert read("workspace.blood")? == before
+        let r = run(["generate", "cloudflare", "--moskito", "checkout"])?
+        assert r.ok && present("worker/src/main.blood")? && present("worker/cloudflare/db.blood")?
+        assert read("worker/wrangler.toml")?.contains("name = \"my-app\"") && read("worker/wrangler.toml")?.contains("new_sqlite_classes = [\"AppDO\"]")
+        assert read("workspace.blood")?.contains("\"worker/cloudflare\", \"worker\"")
+        let again = try { let _ = run(["generate", "cloudflare", "--moskito", "checkout"])?; false } catch { Refusal { .. } => true, e => fail e }
+        assert again
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        cf_fixture("")?
+        let r = run(["generate", "cloudflare", "--moskito", "checkout"])?
+        assert r.ok && !present("worker/cloudflare/db.blood")?
+        assert read("worker/worker.mjs")?.contains("createWorker(wasmModule)")
+        assert !read("worker/wrangler.toml")?.contains("durable_objects")
+    }
+}
+
+test "generate cloudflare refuses postgresql projects without writing files" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        cf_fixture("\"sql.pg\"")?
+        let before = read("workspace.blood")?
+        let msg = try { let _ = run(["generate", "cloudflare", "--moskito", "checkout"])?; "" } catch { Refusal { message } => message, e => fail e }
+        assert msg.contains("PostgreSQL") && !present("worker")? && read("workspace.blood")? == before
+    }
+}

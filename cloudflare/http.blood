@@ -1,0 +1,163 @@
+/// HTTP adapter between `cloudflare/worker.mjs` and a Blood `http.App`.
+///
+/// Request frame:  `[head_len: u32 LE][body_len: u32 LE][HTTP/1.1 head][body]`
+/// Response frame: `[status: u16 LE][flags: u16 LE][headers_len: u32 LE][body_len: u32 LE][headers][body]`
+namespace moskito.cloudflare
+
+pub const FLAG_HAS_BODY: u16 = 1u16
+pub const RESP_HEADER_BYTES: u64 = 12u64
+priv const MAX_RETAINED_BUF: u64 = 65536u64
+priv const INIT_BUF_CAP: u64 = 4096u64
+
+pub struct AppState {
+    priv router: http.Router,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+}
+
+/// Compiles `http.App` once per isolate and returns a handle (`0` on `RouteConflict`).
+pub fn init() -> u64 needs { http.App } {
+    let router: http.Router = match (try http.compile_app()) {
+        .Ok(r) => r,
+        .Err(_) => return 0u64,
+    }
+    std.hot.box_new<AppState>(AppState {
+        router,
+        rx: std.bytes.Bytes.with_capacity(INIT_BUF_CAP),
+        tx: std.bytes.Bytes.with_capacity(INIT_BUF_CAP),
+    })
+}
+
+/// Drops a boxed `AppState` handle.
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<AppState>(handle) }
+
+/// Handles one framed request. Copies response directly into `out` when it fits; otherwise
+/// leaves it buffered for `read_response` and returns the required byte length.
+pub fn handle(handle: u64, req_frame: [u8], mut out: [u8]) -> u32 needs { http.App } {
+    let .Some(st) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AppState>(handle, move st) }
+    dispatch_into(st.router, mut st.rx, mut st.tx, req_frame)
+    let n: u64 = st.tx.len()
+    if n <= out.len() {
+        let _ = std.slice.copy_bytes(mut out, st.tx.view_of())
+        reset_buf(mut st.tx)
+    }
+    n.to_u32()
+}
+
+/// Copies a buffered response left by `handle` when `out` was too small, then clears it.
+pub fn read_response(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(st) = std.hot.try_box_take<AppState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<AppState>(handle, move st) }
+    let n: u64 = st.tx.len()
+    if n == 0u64 || out.len() < n { return 0u32 }
+    let _ = std.slice.copy_bytes(mut out, st.tx.view_of())
+    reset_buf(mut st.tx)
+    n.to_u32()
+}
+
+/// Pure dispatch helper shared by `handle` and native tests.
+pub fn dispatch_into(
+    router: http.Router,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    req_frame: [u8],
+) needs { http.App } {
+    tx.clear()
+    if req_frame.len() < 8u64 {
+        encode_response(mut tx, http.Response.status(400u16), false)
+        return
+    }
+    let head_len: u64 = std.bytes.load_u32_le(req_frame, 0u64).to_u64()
+    let body_len: u64 = std.bytes.load_u32_le(req_frame, 4u64).to_u64()
+    if head_len == 0u64 || 8u64 + head_len + body_len != req_frame.len() {
+        encode_response(mut tx, http.Response.status(400u16), false)
+        return
+    }
+    let head = match (try http.parse_head(req_frame[8u64..(8u64 + head_len)], head_len)) {
+        .Ok(h) => h,
+        .Err(e) => { encode_response(mut tx, http.Response.status(e.status), false); return },
+    }
+    let is_head: bool = head.method is http.Method.Head
+    rx.clear()
+    rx.reserve(head_len + body_len)
+    rx.push_bytes(req_frame[8u64..req_frame.len()])
+    let taken_rx = std.mem.replace<std.bytes.Bytes>(mut rx, std.bytes.Bytes.new())
+    let req = http.Request.from_wire(http.WireRequest {
+        head,
+        body: std.bytes.Span { off: head_len.to_u32(), len: body_len.to_u32() },
+    }, move taken_rx)
+    let resp = http.dispatch(router, mut req)
+    rx = req.into_rx()
+    reset_buf(mut rx)
+    encode_response(mut tx, move resp, is_head)
+}
+
+priv fn encode_response(mut tx: std.bytes.Bytes, move resp: http.Response, is_head: bool) {
+    let http.Response { status: raw_status, content_type, headers, body } = move resp
+    let status: u16 = if raw_status >= 100u16 && raw_status <= 599u16 { raw_status } else { 500u16 }
+    let has_repr: bool = status >= 200u16 && status != 204u16 && status != 304u16
+    let send_body: bool = !is_head && has_repr
+    if send_body && (match body { .SizedEmpty(n) => n > 0u64, _ => false }) {
+        tx.clear(); tx.push_u16_le(500u16); tx.push_u16_le(FLAG_HAS_BODY); tx.push_u32_le(0u32); tx.push_u32_le(0u32)
+        return
+    }
+    let default_ct: bool = has_repr && !(body is .Empty)
+    let declared_len: u64 = body.len()
+    let raw_body: [u8] = body.as_bytes()
+    let body_out_len: u64 = if send_body { raw_body.len() } else { 0u64 }
+
+    tx.clear()
+    tx.reserve(RESP_HEADER_BYTES + headers.len() + content_type.len() + 96u64 + body_out_len)
+    tx.push_u16_le(status)
+    tx.push_u16_le(if send_body { FLAG_HAS_BODY } else { 0u16 })
+    tx.push_u32_le(0u32)
+    tx.push_u32_le(body_out_len.to_u32())
+
+    let hdr_start: u64 = tx.len()
+    let has_cl: bool = false
+    let has_ct: bool = false
+    let lines: [u8] = headers
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cr: u64 = std.bytes.find_byte(lines, i, lines.len(), 13u8)
+        if cr + 1u64 >= lines.len() || lines[cr + 1u64] != 10u8 { break }
+        let colon: u64 = std.bytes.find_byte(lines, i, cr, 58u8)
+        if colon > i && colon < cr {
+            if std.bytes.eq_ignore_ascii_case(lines, i, colon, "content-length") { has_cl = true }
+            else if std.bytes.eq_ignore_ascii_case(lines, i, colon, "content-type") { has_ct = true }
+            tx.push_bytes(lines[i..(cr + 2u64)])
+        }
+        i = cr + 2u64
+    }
+    if !has_ct {
+        if content_type.len() > 0u64 && valid_field_value(content_type) {
+            if status != 304u16 || has_non_ows(content_type) {
+                tx.push_str("Content-Type: "); tx.push_str(content_type); tx.push_str("\r\n")
+            }
+        } else if default_ct {
+            tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+        }
+    }
+    if is_head && has_repr && !has_cl {
+        tx.push_str("Content-Length: "); tx.push_u64(declared_len); tx.push_str("\r\n")
+    }
+    tx.put_u32_le(4u64, (tx.len() - hdr_start).to_u32())
+    if body_out_len > 0u64 { tx.push_bytes(raw_body) }
+}
+
+priv fn valid_field_value(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() { if bs[i] == 13u8 || bs[i] == 10u8 || bs[i] == 0u8 { return false } }
+    true
+}
+
+priv fn has_non_ows(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() { if bs[i] != 32u8 && bs[i] != 9u8 { return true } }
+    false
+}
+
+priv fn reset_buf(mut b: std.bytes.Bytes) {
+    if b.cap() > MAX_RETAINED_BUF { b = std.bytes.Bytes.with_capacity(INIT_BUF_CAP) } else { b.clear() }
+}

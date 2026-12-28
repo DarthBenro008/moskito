@@ -84,6 +84,10 @@ Both use what `inspect` finds, so the document cannot drift from the code. It in
 
 A change is **breaking** when a client that worked before can fail or silently get different data: a removed route, field or parameter, a new required input, a narrower request type, a wider response type, a new response enum value or a renamed operation. With `--json`, `data` lists `{breaking, route, at, message}` and `code` is `breaking`.
 
+## Cloudflare Workers
+
+`moskito generate cloudflare [--moskito <checkout>] [--dry-run] [--json]` adds a `worker/` folder that serves the project's `app/` on Cloudflare Workers, with its data in a SQLite Durable Object. Run it with `cd worker && npm install && npm run dev`. PostgreSQL projects are refused. See [`cloudflare/README.md`](../cloudflare/README.md), above all on migrations.
+
 ## Tests
 
-Run `cli/smoke.sh` for SQLite, `cli/smoke.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/inspect_smoke.sh` checks `inspect` against a running app (needs `python3`).
+Run `cli/smoke.sh` for SQLite, `cli/smoke.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/inspect_smoke.sh` checks `inspect` against a running app (needs `python3`). `cli/cloudflare_smoke.sh` verifies `moskito generate cloudflare` end to end under `wrangler dev --local`.

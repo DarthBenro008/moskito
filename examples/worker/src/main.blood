@@ -1,0 +1,36 @@
+namespace worker
+
+@export("moskito_init")
+pub fn moskito_init() -> u64 {
+    provide { moskito.cloudflare.Host, moskito.cloudflare.Database, worker.app.App, moskito.StrictParams(worker.app.Demo.Http.contract()), moskito.web.Stack(.{}) } { moskito.cloudflare.init() }
+}
+
+@export("moskito_migrate")
+pub fn moskito_migrate() -> i32 {
+    provide { moskito.cloudflare.Host, moskito.cloudflare.Database } {
+        try { moskito.db.migrate(worker.app.migrations(.Sqlite))?.to_i32() } catch {
+            e => { moskito.web.log("error", "migration failed: $e"); -1 }
+        }
+    }
+}
+
+@export("moskito_handle")
+pub fn moskito_handle(state: u64, req: [u8], mut out: [u8]) -> u32 {
+    provide { moskito.cloudflare.Host, moskito.cloudflare.Database, worker.app.App, moskito.StrictParams(worker.app.Demo.Http.contract()), moskito.web.Stack(.{}) } { moskito.cloudflare.handle(state, req, mut out) }
+}
+
+@export("moskito_read_response")
+pub fn moskito_read_response(state: u64, mut out: [u8]) -> u32 { moskito.cloudflare.read_response(state, mut out) }
+
+/// The build starts here, so that every export above is compiled in. Nothing calls it.
+@export("moskito_root")
+pub fn moskito_root(flag: u32) -> u32 {
+    if flag != 0 {
+        let out: [u8; 1] = [0]
+        let state = moskito_init()
+        let _ = moskito_migrate()
+        let _ = moskito_handle(state, [], mut out)
+        let _ = moskito_read_response(state, mut out)
+    }
+    flag
+}

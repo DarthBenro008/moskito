@@ -1,0 +1,19 @@
+Package {
+    name: "worker"
+    src: "src"
+    entry: "worker.moskito_root"
+    deps: [
+        Dep { name: "worker.app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "moskito.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "moskito.db", caps: [.Clock] }
+        Dep { name: "moskito.cloudflare", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["moskito_*", "cf_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

@@ -40,3 +40,24 @@ jobs:
       - run: blood pkg fetch
       - run: PGPASSWORD=moskito createdb -h 127.0.0.1 -p 55432 -U postgres moskito_db_test
       - run: ${{ matrix.run }}
+  cloudflare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install wasm32 toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o /tmp/blood.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/blood.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: cd examples/worker && npm install --no-audit --no-fund
+      - run: examples/worker/smoke.sh
+      - run: cli/cloudflare_smoke.sh

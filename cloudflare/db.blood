@@ -1,0 +1,174 @@
+/// `sql.Db` (SQLite dialect) over Cloudflare Durable Object SQLite (`ctx.storage.sql`).
+namespace moskito.cloudflare
+
+/// Wasm SQL imports provided by `cloudflare/worker.mjs` inside a Durable Object.
+@target(os: "wasm")
+pub shareable extern service CfSql {
+    fn run(kind: u32, req: [u8], mut out: [u8]) -> i32 = "cf_sql_run";
+    fn read(mut out: [u8]) -> i32 = "cf_sql_read";
+    fn exec_script(sql: [u8]) -> i32 = "cf_sql_exec_script";
+    fn begin(mode: u32) -> i64 = "cf_sql_begin";
+    fn commit(tx_id: u64) -> i32 = "cf_sql_commit";
+    fn rollback(tx_id: u64) -> i32 = "cf_sql_rollback";
+    fn savepoint(tx_id: u64, op: u32, seq: u64) -> i32 = "cf_sql_savepoint";
+}
+
+priv const TAG_NULL: u8 = 0u8
+priv const TAG_BOOL: u8 = 1u8
+priv const TAG_INT: u8 = 2u8
+priv const TAG_REAL: u8 = 3u8
+priv const TAG_TEXT: u8 = 4u8
+priv const TAG_BYTES: u8 = 5u8
+priv const SQL_INIT_OUT_CAP: u64 = 4096u64
+
+pub fn sql_error_from_code(code: i32) -> sql.Error {
+    match code {
+        -1i32 => .Connection,
+        -2i32 => .Busy,
+        -3i32 => .Timeout,
+        -4i32 => .UniqueViolation,
+        -5i32 => .ForeignKeyViolation,
+        -6i32 => .Constraint,
+        -7i32 => .Syntax { at: 0u64 },
+        -8i32 => .NotFound,
+        -9i32 => .Decode,
+        -10i32 => .Transaction,
+        -11i32 => .Usage,
+        _ => .Internal,
+    }
+}
+
+/// Encodes `(sql, params)` into the binary wire frame read by `cf_sql_run`.
+pub fn encode_sql_request(s: str, params: [sql.Val]) -> Vec<u8> fails { sql.Error } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64 + params.len() * 16u64)
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_u32_le(params.len().to_u32())
+    for i in 0u64..params.len() {
+        match params[i] {
+            .Null => out.push_byte(TAG_NULL),
+            .Bool(b) => { out.push_byte(TAG_BOOL); out.push_byte(if b { 1u8 } else { 0u8 }) },
+            .Int(v) => { out.push_byte(TAG_INT); out.push_u64_le(v.to_u64()) },
+            .Real(f) => { out.push_byte(TAG_REAL); out.push_u64_le(f.to_bits()) },
+            .Text(t) => { out.push_byte(TAG_TEXT); out.push_u32_le(t.len().to_u32()); out.push_str(t) },
+            .Bytes(b) => { out.push_byte(TAG_BYTES); out.push_u32_le(b.len().to_u32()); out.push_bytes(b.view_of()) },
+            .Ext { .. } => fail sql.Error.Usage,
+        }
+    }
+    out.into_vec()
+}
+
+priv fn read_str(data: [u8], mut r: std.bytes.Reader) -> str fails { sql.Error } {
+    let .Some(len_u) = r.u32_le() else { fail sql.Error.Decode }
+    let len: u64 = len_u.to_u64()
+    if r.remaining() < len { fail sql.Error.Decode }
+    let pos: u64 = r.pos()
+    let s = try { std.bytes.to_str(data[pos..(pos + len)])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+    let _ = r.seek(pos + len)
+    s
+}
+
+/// Decodes a `cf_sql_run` response frame into `sql.BatchOut`.
+pub fn decode_sql_response(kind: sql.BatchKind, data: [u8]) -> sql.BatchOut fails { sql.Error } {
+    let r = std.bytes.Reader.new(data)
+    if kind is .Exec {
+        let .Some(w) = r.u64_le() else { fail sql.Error.Decode }
+        return sql.BatchOut.Exec { changes: w.to_i64() }
+    }
+    let .Some(ncols_u) = r.u32_le() else { fail sql.Error.Decode }
+    let ncols: u64 = ncols_u.to_u64()
+    let columns: Vec<str> = Vec.with_capacity(ncols)
+    for _c in 0u64..ncols { columns.push(read_str(data, mut r)?) }
+    let .Some(nrows_u) = r.u32_le() else { fail sql.Error.Decode }
+    let nrows: u64 = nrows_u.to_u64()
+    let items: Vec<sql.Record> = Vec.with_capacity(nrows)
+    for _row in 0u64..nrows {
+        let vals: Vec<sql.Val> = Vec.with_capacity(ncols)
+        for _c in 0u64..ncols {
+            let .Some(tag) = r.u8() else { fail sql.Error.Decode }
+            let val: sql.Val = if tag == TAG_NULL {
+                sql.Val.Null
+            } else if tag == TAG_INT {
+                let .Some(w) = r.u64_le() else { fail sql.Error.Decode }
+                sql.Val.Int(w.to_i64())
+            } else if tag == TAG_REAL {
+                let .Some(w) = r.u64_le() else { fail sql.Error.Decode }
+                sql.Val.Real(std.f64.from_bits(w))
+            } else if tag == TAG_TEXT {
+                sql.Val.Text(read_str(data, mut r)?)
+            } else if tag == TAG_BYTES {
+                let .Some(blen_u) = r.u32_le() else { fail sql.Error.Decode }
+                let blen: u64 = blen_u.to_u64()
+                if r.remaining() < blen { fail sql.Error.Decode }
+                let pos: u64 = r.pos()
+                let vec: Vec<u8> = Vec.with_capacity(blen)
+                vec.push_bytes(data[pos..(pos + blen)])
+                let _ = r.seek(pos + blen)
+                sql.Val.Bytes(move vec)
+            } else {
+                fail sql.Error.Decode
+            }
+            vals.push(move val)
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.BatchOut.Rows { rows: sql.Rows { columns, items } }
+}
+
+/// Live `sql.Db` layer backed by Durable Object SQLite (`CfSql`).
+pub layer Sqlite: sql.Db needs { CfSql } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let req = encode_sql_request(s, params)?
+        let kc: u32 = match kind { .Exec => 0u32, .Query => 1u32, .Returning => 2u32 }
+        let small: Vec<u8> = Vec.filled<u8>(SQL_INIT_OUT_CAP, 0u8)
+        let rc: i32 = CfSql.run(kc, req.view_of(), mut small)
+        if rc < 0i32 { fail sql_error_from_code(rc) }
+        let len: u64 = rc.to_u64()
+        if len <= SQL_INIT_OUT_CAP { return decode_sql_response(kind, small.view_of()[0u64..len])? }
+        let big: Vec<u8> = Vec.filled<u8>(len, 0u8)
+        let got: i32 = CfSql.read(mut big)
+        if got < 0i32 { fail sql_error_from_code(got) }
+        if got.to_u64() != len { fail sql.Error.Decode }
+        decode_sql_response(kind, big.view_of())?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let rc: i32 = CfSql.exec_script(s)
+        if rc < 0i32 { fail sql_error_from_code(rc) }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let mc: u32 = match mode { .Deferred => 0u32, .Immediate => 1u32, .Exclusive => 2u32, .ReadOnly => 3u32 }
+        let res: i64 = CfSql.begin(mc)
+        if res <= 0i64 { fail sql_error_from_code(res.to_i32()) }
+        res.to_u64()
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let rc: i32 = CfSql.commit(tx_id)
+        if rc < 0i32 { fail sql_error_from_code(rc) }
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let rc: i32 = CfSql.rollback(tx_id)
+        if rc < 0i32 { fail sql_error_from_code(rc) }
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if seq == 0u64 { fail sql.Error.Usage }
+        if !(std.os.target() is .Wasm) { fail sql.Error.Connection }
+        let oc: u32 = match op { .Save => 0u32, .Release => 1u32, .Rollback => 2u32 }
+        let rc: i32 = CfSql.savepoint(tx_id, oc, seq)
+        if rc < 0i32 { fail sql_error_from_code(rc) }
+    }
+}
+
+/// The Durable Object's own SQLite database.
+pub bundle Database = { CfSql, Sqlite }

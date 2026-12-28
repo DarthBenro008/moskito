@@ -1,0 +1,78 @@
+/// Host-imported Cloudflare Workers layers: `Env`, `Clock`, `Random`, and `ConsoleLog`.
+namespace moskito.cloudflare
+
+/// Wasm imports provided by `cloudflare/worker.mjs` under `"env"`.
+@target(os: "wasm")
+pub shareable extern service CfHost {
+    /// Looks up string binding `name`. Returns `-1` when absent/non-string, else UTF-8 byte length.
+    fn env_get(name: [u8], mut out: [u8]) -> i32 = "cf_env_get";
+    fn clock_now_ns() -> u64 = "cf_clock_now_ns";
+    fn clock_wall_ns() -> i64 = "cf_clock_wall_ns";
+    fn random_fill(mut out: [u8]) -> i32 = "cf_random_fill";
+    fn log_write(line: [u8]) = "cf_log";
+}
+
+priv fn cf_env_bytes(name: str) -> Option<std.bytes.Bytes> needs { CfHost } {
+    if !(std.os.target() is .Wasm) || name.len() == 0u64 { return .None }
+    let key: [u8] = name
+    let buf = [0u8; 256]
+    let n: i32 = CfHost.env_get(key, mut buf)
+    if n < 0i32 { return .None }
+    let len: u64 = n.to_u64()
+    if len <= 256u64 {
+        let out = std.bytes.Bytes.with_capacity(len)
+        out.push_bytes(buf[0u64..len])
+        return .Some(out)
+    }
+    let big: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let got: i32 = CfHost.env_get(key, mut big)
+    if got < 0i32 || got.to_u64() > len { return .None }
+    let out = std.bytes.Bytes.with_capacity(got.to_u64())
+    out.push_bytes(big.view_of()[0u64..got.to_u64()])
+    .Some(out)
+}
+
+/// `std.sys.Env` over Workers string vars and secrets (non-string bindings are omitted).
+pub layer Env: std.sys.Env needs { CfHost } {
+    fn var(name: str) -> Option<str> {
+        let .Some(raw) = cf_env_bytes(name) else { return .None }
+        try { .Some(raw.to_str()?) } catch { std.Malformed { .. } => .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { cf_env_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "cloudflare-worker" }
+}
+
+/// `std.sys.Clock` over `performance.now()` and `Date.now()`. `sleep` is a no-op on Workers.
+pub layer Clock: std.sys.Clock needs { CfHost } {
+    fn now() -> u64 { if std.os.target() is .Wasm { CfHost.clock_now_ns() } else { 0u64 } }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: if std.os.target() is .Wasm { CfHost.clock_wall_ns() } else { 0i64 } }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// `std.sys.Random` over `crypto.getRandomValues`.
+pub layer Random: std.sys.Random needs { CfHost } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if n == 0u64 { return Vec.new() }
+        if !(std.os.target() is .Wasm) { fail std.os.Errno { code: std.os.ENOSYS } }
+        let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let rc: i32 = CfHost.random_fill(mut out)
+        if rc != 0i32 { fail std.os.Errno { code: rc } }
+        out
+    }
+}
+
+/// `moskito.web.Log` sending ready-made JSON log lines to Cloudflare's `console`.
+pub layer ConsoleLog: moskito.web.Log needs { CfHost } {
+    fn write(line: str) {
+        if std.os.target() is .Wasm { CfHost.log_write(line) }
+    }
+}
+
+/// What every Worker provides around its application.
+pub bundle Host = { CfHost, Env, Clock, Random, ConsoleLog, moskito.web.Ids }

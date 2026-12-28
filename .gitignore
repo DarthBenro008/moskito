@@ -1,4 +1,5 @@
 .blood/
+.wrangler/
 *.db
 *.db-shm
 *.db-wal

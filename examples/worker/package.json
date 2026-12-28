@@ -1,0 +1,12 @@
+{
+  "name": "moskito-cloudflare-worker-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "smoke": "./smoke.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

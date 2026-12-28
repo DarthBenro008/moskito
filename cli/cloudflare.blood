@@ -1,0 +1,171 @@
+namespace moskito.cli
+
+fn cloudflare(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if !present(MAIN)? || !present("app/package.blood")? || !present("workspace.blood")? {
+        fail Refusal { message: "Run from the project root containing $MAIN, app/package.blood and workspace.blood." }
+    }
+    let manifest = read("app/package.blood")?
+    if manifest.contains("\"sql.pg\"") {
+        fail Refusal { message: "PostgreSQL projects cannot run on Cloudflare Workers. Durable Object SQLite supports projects created with --db sqlite or --db none." }
+    }
+    let has_db = manifest.contains("\"sql.sqlite\"")
+    let main_src = read(MAIN)?
+    if !main_src.contains("pub bundle App = {") {
+        fail Refusal { message: "$MAIN must group the layers it serves as `pub bundle App = { ... }`. A new project shows how." }
+    }
+    if !main_src.contains("pub fn web()") { fail Refusal { message: "$MAIN must export `pub fn web() -> moskito.web.Options`." } }
+    if has_db && !main_src.contains("pub fn migrations(") {
+        fail Refusal { message: "$MAIN must export `pub fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration>`." }
+    }
+    p.original = read("workspace.blood")?
+    let conflicts = Vec.new<str>()
+    if present("worker")? { conflicts.push("worker") }
+    if p.original.contains("\"worker\"") || p.original.contains("\"worker/cloudflare\"") { conflicts.push("workspace.blood") }
+    if !conflicts.is_empty() {
+        fail Refusal { message: "Already exists: ${std.text.join(conflicts, ", ")}. Remove it before regenerating." }
+    }
+    let parts = p.original.split("members: [")
+    if parts.len() != 2 { fail Refusal { message: "Cannot find `members: [...]` in workspace.blood." } }
+    let tail = parts[1].split("]")
+    if tail.len() < 2 { fail Refusal { message: "Cannot find closing `]` for `members` in workspace.blood." } }
+    let existing = tail[0].clone()
+    let rest = parts[1][existing.len()..parts[1].len()].clone()
+    let sep = if existing.is_empty() { "" } else { ", " }
+    p.updated = parts[0].concat("members: [").concat(existing).concat(sep).concat("\"worker/cloudflare\", \"worker\"").concat(rest)
+    p.report.edits.push("workspace.blood members: add \"worker/cloudflare\", \"worker\"")
+
+    let wname = worker_name(main_src)
+    runtime(mut p, root, has_db)?
+    let db_deps = if has_db { "\n        Dep { name: \"moskito.db\", caps: [.Clock] }\n        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }" } else { "" }
+    p.add("worker/package.blood", "Package {
+    name: \"worker\"
+    src: \"src\"
+    entry: \"worker.moskito_root\"
+    deps: [
+        Dep { name: \"app\", caps: $WORKER_CAPS }
+        Dep { name: \"moskito\", caps: $HTTP_CAPS }
+        Dep { name: \"moskito.cloudflare\", caps: $WEB_CAPS, allow_ffi: true }
+        Dep { name: \"moskito.web\", caps: $WEB_CAPS }
+        Dep { name: \"http\", source: .Blood, caps: $HTTP_CAPS }$db_deps
+    ]
+    caps: $WORKER_CAPS
+    ffi: Ffi {
+        symbols: [\"moskito_*\", \"cf_*\"]
+        common: Link { ld_flags: [\"--allow-undefined\"] }
+    }
+}
+")
+    p.add("worker/src/main.blood", worker_main(has_db))
+    p.add("worker/worker.mjs", if has_db { WORKER_JS_SQLITE.clone() } else { WORKER_JS_NONE.clone() })
+    let bindings = if has_db { DURABLE_OBJECT } else { "" }
+    p.add("worker/wrangler.toml", "name = \"$wname\"
+main = \"worker.mjs\"
+compatibility_date = \"2026-01-01\"
+
+[build]
+command = \"sh cloudflare/build.sh\"
+watch_dir = [\"../app\", \"src\"]
+$bindings")
+    p.add("worker/package.json", "{
+  \"name\": \"$wname\",
+  \"private\": true,
+  \"type\": \"module\",
+  \"scripts\": { \"dev\": \"wrangler dev --local\", \"deploy\": \"wrangler deploy\" },
+  \"devDependencies\": { \"wrangler\": \"^4.0.0\" }
+}
+")
+    p.add("worker/.gitignore", "dist/\n.wrangler/\nnode_modules/\n")
+}
+
+/// The part of `worker/` that belongs to Moskito.
+fn runtime(mut p: Plan, root: str, has_db: bool) needs { std.sys.Fs } fails { Refusal } {
+    let manifest = read("$root/cloudflare/package.blood")?
+    p.add("worker/cloudflare/package.blood", if has_db { manifest } else { manifest.replace("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n", "") })
+    if has_db { p.add("worker/cloudflare/db.blood", read("$root/cloudflare/db.blood")?) }
+    for file in ["http.blood", "host.blood", "worker.mjs", "build.sh"] { p.add("worker/cloudflare/$file", read("$root/cloudflare/$file")?) }
+}
+
+fn worker_name(main_src: str) -> str {
+    let parts = main_src.split("database_path: str = \"")
+    if parts.len() >= 2 {
+        let raw = parts[1].split(".db\"")[0].replace("_", "-")
+        if !raw.is_empty() && raw.len() <= 63 { return raw }
+    }
+    "moskito-app"
+}
+
+const WORKER_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+
+const DURABLE_OBJECT: str = r#"
+[[durable_objects.bindings]]
+name = "APP_DO"
+class_name = "AppDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AppDO"]
+"#
+
+const WORKER_JS_SQLITE: str = r#"import { DurableObject } from 'cloudflare:workers';
+import wasmModule from './dist/worker.wasm';
+import { createDurableObject } from './cloudflare/worker.mjs';
+
+export const AppDO = createDurableObject(DurableObject, wasmModule);
+
+export default {
+  fetch(request, env) {
+    const stub = env.APP_DO.get(env.APP_DO.idFromName('default'));
+    return stub.fetch(request);
+  },
+};
+"#
+
+const WORKER_JS_NONE: str = r#"import wasmModule from './dist/worker.wasm';
+import { createWorker } from './cloudflare/worker.mjs';
+
+export default createWorker(wasmModule);
+"#
+
+fn worker_main(has_db: bool) -> str {
+    let database = if has_db { "moskito.cloudflare.Database, " } else { "" }
+    let migrate = if has_db { MIGRATE } else { "" }
+    let call = if has_db { "        let _ = moskito_migrate()\n" } else { "" }
+    "namespace worker
+
+@export(\"moskito_init\")
+pub fn moskito_init() -> u64 {
+    provide { moskito.cloudflare.Host, ${database}app.App, moskito.StrictParams(app.Root.Http.contract()), moskito.web.Stack(app.web()) } { moskito.cloudflare.init() }
+}
+$migrate
+@export(\"moskito_handle\")
+pub fn moskito_handle(state: u64, req: [u8], mut out: [u8]) -> u32 {
+    provide { moskito.cloudflare.Host, ${database}app.App, moskito.StrictParams(app.Root.Http.contract()), moskito.web.Stack(app.web()) } { moskito.cloudflare.handle(state, req, mut out) }
+}
+
+@export(\"moskito_read_response\")
+pub fn moskito_read_response(state: u64, mut out: [u8]) -> u32 { moskito.cloudflare.read_response(state, mut out) }
+
+/// The build starts here, so that every export above is compiled in. Nothing calls it.
+@export(\"moskito_root\")
+pub fn moskito_root(flag: u32) -> u32 {
+    if flag != 0 {
+        let out: [u8; 1] = [0]
+        let state = moskito_init()
+$call        let _ = moskito_handle(state, [], mut out)
+        let _ = moskito_read_response(state, mut out)
+    }
+    flag
+}
+"
+}
+
+const MIGRATE: str = r#"
+@export("moskito_migrate")
+pub fn moskito_migrate() -> i32 {
+    provide { moskito.cloudflare.Host, moskito.cloudflare.Database } {
+        try { moskito.db.migrate(app.migrations(.Sqlite))?.to_i32() } catch {
+            e => { moskito.web.log("error", "migration failed: $e"); -1 }
+        }
+    }
+}
+"#

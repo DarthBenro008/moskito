@@ -1,0 +1,20 @@
+name = "moskito-worker"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "sh ../../cloudflare/build.sh"
+watch_dir = ["app", "src"]
+
+[vars]
+GREETING = "hello-from-cloudflare"
+APP_TAG = "edge"
+APP_SECRET = "s3cr3t-local"
+
+[[durable_objects.bindings]]
+name = "POSTS_DO"
+class_name = "PostsDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PostsDO"]

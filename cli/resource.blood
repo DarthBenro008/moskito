@@ -123,19 +123,22 @@ fn resource(mut p: Plan, name: str, move fs: Vec<Field>) needs { std.sys.Fs } fa
     p.add(move source, template(name, api, fs, version))
     p.add(move spec, tests(name, api, fs, pg))
     let signature = "fn $name(mut r: http.At<$api.Http.Routes>) -> http.Response"
-    insert(mut p, "routes", "    @http.mount(path: \"/$name\")\n    $signature")?
-    insert(mut p, "services", "    $api,")?
-    insert(mut p, "handlers", "    $signature { $api.Http.handle(mut r) }")?
-    insert(mut p, "migrations", "        $api.migration(_dialect),")?
-    insert(mut p, "layers", "        $api.Sql,")?
+    insert(mut p, "routes", "@http.mount(path: \"/$name\")\n$signature")?
+    insert(mut p, "services", "$api,")?
+    insert(mut p, "handlers", "$signature { $api.Http.handle(mut r) }")?
+    insert(mut p, "migrations", "$api.migration(_dialect),")?
+    insert(mut p, "layers", "$api.Sql,")?
 }
 
 fn insert(mut p: Plan, key: str, line: str) fails { Refusal } {
-    let indent = if key == "layers" || key == "migrations" { "        " } else { "    " }
-    let marker = "\n${indent}// moskito:$key\n"
-    if p.updated.split(marker).len() != 2 {
-        fail Refusal { message: "Restore exactly one // moskito:$key marker in $MAIN with its original indentation." }
+    let mark = "// moskito:$key\n"
+    let parts = p.updated.split(mark)
+    let start = parts[0].rfind("\n") ?? 0
+    let indent = parts[0][start..parts[0].len()]
+    if parts.len() != 2 || indent.trim() != "" {
+        fail Refusal { message: "Restore exactly one // moskito:$key marker on its own line in $MAIN." }
     }
-    p.updated = p.updated.replace(marker, "\n$line$marker")
+    let added = line.replace("\n", indent)
+    p.updated = "${parts[0]}$added$indent$mark${parts[1]}"
     p.report.edits.push("$MAIN before // moskito:$key\n$line")
 }

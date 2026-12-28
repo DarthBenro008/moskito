@@ -1,0 +1,202 @@
+namespace moskito.cloudflare
+
+@derive(std.Json, Eq, Show)
+priv struct EchoIn { name: str, count: i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct EchoOut { greeting: str, count: i64 }
+
+@derive(http.Api)
+priv service TestApi {
+    @http.get(path: "/items/{id}")
+    fn get_item(id: i64) -> EchoOut
+
+    @http.post(path: "/echo", status: 201)
+    @http.body(payload)
+    fn echo(payload: EchoIn) -> EchoOut
+
+    @http.get(path: "/cookies")
+    fn cookies() -> http.Response
+
+    @http.post(path: "/bin")
+    @http.raw_body(raw)
+    fn bin(raw: [u8]) -> http.Response
+
+    @http.get(path: "/empty")
+    fn empty() -> http.Response
+
+    @http.get(path: "/boom")
+    fn boom() -> http.Response
+}
+
+priv layer TestApi.Impl: TestApi {
+    fn get_item(id: i64) -> EchoOut { EchoOut { greeting: "item-$id", count: id } }
+    fn echo(payload: EchoIn) -> EchoOut { EchoOut { greeting: "hi ${payload.name}", count: payload.count } }
+    fn cookies() -> http.Response {
+        http.Response {
+            status: 200u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: "Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nX-Dup: one\r\nX-Dup: two\r\n",
+            body: .Text("ok"),
+        }
+    }
+    fn bin(raw: [u8]) -> http.Response {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() { out.push(raw[i] ^ 0x5au8) }
+        http.Response { status: 200u16, content_type: "application/octet-stream", headers: "", body: .Bytes(out) }
+    }
+    fn empty() -> http.Response { http.Response.status(204u16) }
+    fn boom() -> http.Response { http.Response.text(500u16, "internal-secret-cause") }
+}
+
+priv fn build_frame(head: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + head.len() + body.len())
+    b.push_u32_le(head.len().to_u32()); b.push_u32_le(body.len().to_u32())
+    b.push_str(head); b.push_bytes(body)
+    b.into_vec()
+}
+
+priv struct DecodedResp { status: u16, flags: u16, headers: str, body: Vec<u8> }
+
+priv fn decode_resp(frame: [u8]) -> DecodedResp {
+    assert frame.len() >= RESP_HEADER_BYTES
+    let status = std.bytes.load_u16_le(frame, 0u64)
+    let flags = std.bytes.load_u16_le(frame, 2u64)
+    let hlen = std.bytes.load_u32_le(frame, 4u64).to_u64()
+    let blen = std.bytes.load_u32_le(frame, 8u64).to_u64()
+    assert RESP_HEADER_BYTES + hlen + blen == frame.len()
+    let headers = std.bytes.to_str(frame[RESP_HEADER_BYTES..(RESP_HEADER_BYTES + hlen)]) ?? ""
+    let body: Vec<u8> = Vec.with_capacity(blen)
+    body.push_bytes(frame[(RESP_HEADER_BYTES + hlen)..frame.len()])
+    DecodedResp { status, flags, headers, body }
+}
+
+priv fn run_req(h: u64, frame: [u8], mut out: Vec<u8>) -> DecodedResp needs { http.App } {
+    let n = handle(h, frame, mut out).to_u64()
+    decode_resp(out.view_of()[0u64..n])
+}
+
+test "HTTP adapter handles typed routes, 404, 405, 422, 204, cookies, binary, slow path" {
+    provide { TestApi.Impl, TestApi.Http.App } {
+        let h = init()
+        assert h != 0u64
+        defer { let _ = close(h) }
+        let out: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+
+        let f1 = build_frame("GET /items/42 HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        let r1 = run_req(h, f1.view_of(), mut out)
+        assert r1.status == 200u16 && r1.flags == FLAG_HAS_BODY
+        assert r1.headers.contains("Content-Type: application/json")
+        assert (std.bytes.to_str(r1.body.view_of()) ?? "").contains("\"greeting\":\"item-42\"")
+
+        let body2 = "{\"name\":\"Ada\",\"count\":7}"
+        let f2 = build_frame("POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: ${body2.len()}\r\n\r\n", body2)
+        let r2 = run_req(h, f2.view_of(), mut out)
+        assert r2.status == 201u16 && (std.bytes.to_str(r2.body.view_of()) ?? "").contains("\"greeting\":\"hi Ada\"")
+
+        let bad = "{\"name\":123}"
+        let f3 = build_frame("POST /echo HTTP/1.1\r\nHost: example.com\r\nContent-Length: ${bad.len()}\r\n\r\n", bad)
+        assert run_req(h, f3.view_of(), mut out).status == 422u16
+
+        let f4 = build_frame("DELETE /echo HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        let r4 = run_req(h, f4.view_of(), mut out)
+        assert r4.status == 405u16 && r4.headers.contains("Allow:")
+
+        let f5 = build_frame("GET /nope HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        assert run_req(h, f5.view_of(), mut out).status == 404u16
+
+        let f6 = build_frame("GET /cookies HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        let r6 = run_req(h, f6.view_of(), mut out)
+        assert r6.headers.contains("Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\n")
+        assert r6.headers.contains("X-Dup: one\r\nX-Dup: two\r\n")
+
+        let raw: [u8; 5] = [0u8, 1u8, 127u8, 128u8, 255u8]
+        let f7 = build_frame("POST /bin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n", raw)
+        let r7 = run_req(h, f7.view_of(), mut out)
+        assert r7.status == 200u16 && r7.body.len() == 5u64
+        for i in 0u64..5u64 { assert r7.body[i] == (raw[i] ^ 0x5au8) }
+
+        let f8 = build_frame("GET /empty HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        let r8 = run_req(h, f8.view_of(), mut out)
+        assert r8.status == 204u16 && r8.flags == 0u16 && r8.body.len() == 0u64
+
+        let tiny: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        let needed = handle(h, f1.view_of(), mut tiny).to_u64()
+        assert needed > 8u64
+        let exact: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+        assert read_response(h, mut exact).to_u64() == needed
+        assert decode_resp(exact.view_of()).status == 200u16
+    }
+}
+
+priv layer CaptureLog(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): moskito.web.Log {
+    fn write(line: str) { std.sync.Shared.with_mutex(lines, |mut xs: Vec<str>| { xs.push(line.clone()) }) }
+}
+
+test "moskito.web.Stack over HTTP adapter hides 500 cause in log only" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        CaptureLog(lines),
+        moskito.web.Ids,
+        TestApi.Impl,
+        TestApi.Http.App,
+        moskito.web.Stack(.{}),
+    } {
+        let h = init()
+        assert h != 0u64
+        defer { let _ = close(h) }
+        let out: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        let f = build_frame("GET /boom HTTP/1.1\r\nHost: example.com\r\n\r\n", b"")
+        let r = run_req(h, f.view_of(), mut out)
+        assert r.status == 500u16
+        assert r.headers.contains("X-Request-Id:")
+        let body = std.bytes.to_str(r.body.view_of()) ?? ""
+        assert !body.contains("internal-secret-cause") && body.contains("request_id")
+    }
+    let got = std.sync.Shared.with_mutex(lines, |mut xs: Vec<str>| { xs.clone() })
+    assert got.len() == 1u64
+    assert got[0].contains("\"level\":\"error\"") && got[0].contains("internal-secret-cause")
+}
+
+test "SQL wire codec roundtrips Null, Bool, i64 extremes, f64, Text, Bytes, and typed errors" {
+    let i64_max: i64 = 9_223_372_036_854_775_807i64
+    let i64_min: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let req = encode_sql_request(
+        "SELECT ?, ?, ?, ?, ?, ?",
+        [sql.null(), sql.bool(true), sql.int(i64_max), sql.real(3.5), sql.text("héllo"), sql.bytes([0u8, 255u8])],
+    )?
+    assert req.len() > 30u64
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(6u32)
+    for name in ["a", "b", "c", "d", "e", "f"] { b.push_u32_le(name.len().to_u32()); b.push_str(name) }
+    b.push_u32_le(1u32)
+    b.push_byte(2u8); b.push_u64_le(i64_max.to_u64())
+    b.push_byte(2u8); b.push_u64_le(i64_min.to_u64())
+    b.push_byte(3u8); b.push_u64_le((1.0f64).to_bits())
+    b.push_byte(4u8); b.push_u32_le(2u32); b.push_str("ok")
+    b.push_byte(5u8); b.push_u32_le(2u32); b.push_bytes([10u8, 20u8])
+    b.push_byte(0u8)
+
+    let sql.BatchOut.Rows { rows } = decode_sql_response(.Query, b.view_of())? else { assert false; return }
+    assert rows.columns.len() == 6u64 && rows.items.len() == 1u64
+    assert rows.items[0].vals[0] == sql.Val.Int(i64_max)
+    assert rows.items[0].vals[1] == sql.Val.Int(i64_min)
+    assert rows.items[0].vals[2] == sql.Val.Real(1.0)
+    assert rows.items[0].vals[3] == sql.Val.Text("ok")
+    assert rows.items[0].vals[4] == sql.Val.Bytes([10u8, 20u8])
+    assert rows.items[0].vals[5] == sql.Val.Null
+
+    let eb = std.bytes.Bytes.new()
+    eb.push_u64_le(3u64)
+    assert decode_sql_response(.Exec, eb.view_of())? == sql.BatchOut.Exec { changes: 3i64 }
+
+    assert sql_error_from_code(-4i32) == sql.Error.UniqueViolation
+    assert sql_error_from_code(-5i32) == sql.Error.ForeignKeyViolation
+    assert sql_error_from_code(-6i32) == sql.Error.Constraint
+    assert sql_error_from_code(-8i32) == sql.Error.NotFound
+    assert sql_error_from_code(-10i32) == sql.Error.Transaction
+}

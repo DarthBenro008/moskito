@@ -64,7 +64,7 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
             else { "\n    @config.Config(env: \"DATABASE_PATH\") database_path: str = \"$name.db\"," }
         start = if pg { PG_START } else { SQLITE_START }
         migrations = "
-fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
+pub fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
     [
         // moskito:migrations
     ]
@@ -133,11 +133,18 @@ fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { config.Error, std
 $start
 }
 
+/// The application's own layers. Each host, such as `serve`, adds what surrounds them.
+pub bundle App = {
+    // moskito:layers
+    Root.Live, Root.Http.App
+}
+
+/// CORS origins, response headers and request logging.
+pub fn web() -> moskito.web.Options { .{} }
+
 fn serve(port: u16) needs { std.sys.Host, std.tasks.Tasks$needs_db } fails { std.sys.IoError, http.RouteConflict$errors } {
     ${setup}provide {
-        moskito.web.Log.Stderr, moskito.web.Ids,
-        // moskito:layers
-        Root.Live, Root.Http.App, moskito.StrictParams(Root.Http.contract()), moskito.web.Stack(.{})
+        moskito.web.Log.Stderr, moskito.web.Ids, App, moskito.StrictParams(Root.Http.contract()), moskito.web.Stack(web())
     } { moskito.serve(port, Root.Http.contract(), .{})? }
 }
 

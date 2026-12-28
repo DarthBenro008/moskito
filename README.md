@@ -14,6 +14,7 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 | [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
 | [`moskito.net`](net/README.md) | Experimental HTTP/1.1 server with its own io_uring engine, worker threads for blocking handlers, and streaming ([measurements](net/BENCHMARK.md)) |
 | [`moskito.nethttp`](nethttp/app.blood) | Runs typed services on `moskito.net` |
+| [`moskito.cloudflare`](cloudflare/README.md) | Runs the same application on Cloudflare Workers, with its data in a SQLite Durable Object |
 
 Each package is separate. An application compiles only what it uses.
 

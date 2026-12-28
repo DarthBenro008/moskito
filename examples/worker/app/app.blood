@@ -1,0 +1,171 @@
+/// Target-neutral Moskito service compiled identically for Cloudflare Workers (wasm32) and native.
+namespace worker.app
+
+@derive(sql.Row)
+pub struct PostRow { pub id: i64, pub title: str, pub body: str, pub published: bool, pub big: i64 }
+
+@derive(std.Json, Eq, Show)
+pub struct Post { pub id: i64, pub title: str, pub body: str, pub published: bool, pub big: i64 }
+
+@derive(std.Json)
+pub struct Post.Draft { pub title: str, pub body: str, pub published: bool, pub big: i64 = 0i64 }
+
+@derive(std.Json, Eq, Show)
+pub struct InfoOut { pub greeting: str, pub has_secret: bool, pub wall_ns: i64, pub request_id: str }
+
+@derive(Copy, Eq, Show)
+pub enum Failure { TitleTaken, Database }
+
+impl http.Status for Failure {
+    fn status(e: Self) -> u16 { match e { .TitleTaken => 409u16, .Database => 500u16 } }
+}
+
+@derive(http.Api)
+pub service Demo {
+    @http.get(path: "/health")
+    fn health() -> str
+
+    @http.post(path: "/bin")
+    @http.raw_body(raw)
+    fn bin(raw: [u8]) -> http.Response
+
+    @http.get(path: "/headers")
+    fn multi_headers() -> http.Response
+
+    @http.get(path: "/info")
+    fn info() -> InfoOut
+
+    @http.get(path: "/fail")
+    fn fail_500() -> http.Response
+
+    @http.get(path: "/trap")
+    fn trigger_trap() -> str
+
+    @http.get(path: "/posts")
+    fn list_posts() -> Vec<Post> fails { Failure }
+
+    @http.get(path: "/posts/{id}")
+    fn get_post(id: i64) -> Post fails { std.NotFound, Failure }
+
+    @http.post(path: "/posts", status: 201)
+    @http.body(post)
+    fn create_post(post: Post.Draft) -> Post fails { Failure }
+
+    @http.delete(path: "/posts/{id}", status: 204)
+    fn delete_post(id: i64) fails { std.NotFound, Failure }
+
+    /// Verifies `exec()` row counts on a table with two indexes (DDL, UPDATE/DELETE 0, 1, 3 rows).
+    @http.post(path: "/posts/changes-check")
+    fn changes_check() -> Vec<i64> fails { Failure }
+}
+
+pub layer Demo.Live: Demo needs { std.sys.Env, std.sys.Clock, moskito.web.RequestId, sql.Db } {
+    fn health() -> str { "ok" }
+
+    fn bin(raw: [u8]) -> http.Response {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        out.push_bytes(raw)
+        http.Response { status: 200u16, content_type: "application/octet-stream", headers: "X-Byte-Len: ${raw.len()}\r\n", body: .Bytes(out) }
+    }
+
+    fn multi_headers() -> http.Response {
+        http.Response {
+            status: 200u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: "Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/; HttpOnly\r\nX-Repeat: one\r\nX-Repeat: two\r\n",
+            body: .Text("headers-ok"),
+        }
+    }
+
+    fn info() -> InfoOut {
+        InfoOut {
+            greeting: std.sys.Env.var("GREETING") ?? "hello",
+            has_secret: (std.sys.Env.var("APP_SECRET") ?? "") == "s3cr3t-local",
+            wall_ns: std.sys.Clock.wall().ns,
+            request_id: moskito.web.request_id(),
+        }
+    }
+
+    fn fail_500() -> http.Response { http.Response.text(500u16, "secret-internal-cause-42") }
+
+    fn trigger_trap() -> str {
+        let xs: [u8; 2] = [1u8, 2u8]
+        let idx: u64 = 99u64
+        "${xs[idx]}"
+    }
+
+    fn list_posts() -> Vec<Post> fails { Failure } {
+        let rows = try { sql"SELECT id, title, body, published, big FROM posts ORDER BY id ASC LIMIT 100".query_as<PostRow>()? }
+            catch { _ => fail Failure.Database }
+        [r.public() for r in rows]
+    }
+
+    fn get_post(id: i64) -> Post fails { std.NotFound, Failure } {
+        let found = try { sql"SELECT id, title, body, published, big FROM posts WHERE id = $id".query_opt<PostRow>()? }
+            catch { _ => fail Failure.Database }
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    /// Two writes in one transaction; a taken title fails the second write and rolls back the first.
+    fn create_post(post: Post.Draft) -> Post fails { Failure } {
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> Post {
+                let row = tx.returning_one<PostRow>(
+                    sql"INSERT INTO posts(title, body, published, big) VALUES(${post.title}, ${post.body}, ${post.published}, ${post.big}) RETURNING id, title, body, published, big"
+                )?
+                let _ = tx.exec(sql"INSERT INTO titles(title, post_id) VALUES(${post.title}, ${row.id})")?
+                row.public()
+            })?
+        } catch {
+            sql.Error.UniqueViolation => fail Failure.TitleTaken,
+            _ => fail Failure.Database,
+        }
+    }
+
+    fn delete_post(id: i64) fails { std.NotFound, Failure } {
+        let deleted = try {
+            sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                let _ = tx.exec(sql"DELETE FROM titles WHERE post_id = $id")?
+                tx.exec(sql"DELETE FROM posts WHERE id = $id")?
+            })?
+        } catch { _ => fail Failure.Database }
+        if deleted == 0i64 { fail std.NotFound {} }
+    }
+
+    fn changes_check() -> Vec<i64> fails { Failure } {
+        try {
+            let out: Vec<i64> = []
+            // Table has two secondary indexes (UNIQUE on a, plus idx_indexed_b on b).
+            out.push(sql"DELETE FROM indexed_items".exec()?)
+            out.push(sql"CREATE TABLE IF NOT EXISTS ddl_noop(x INT)".exec()?)
+            out.push(sql"INSERT INTO indexed_items(a, b) VALUES('k1', 'g1')".exec()?)
+            out.push(sql"INSERT INTO indexed_items(a, b) VALUES('k2', 'g1'), ('k3', 'g1'), ('k4', 'g2')".exec()?)
+            out.push(sql"CREATE TABLE IF NOT EXISTS ddl_after_dml(x INT)".exec()?)
+            out.push(sql"UPDATE indexed_items SET b = 'x' WHERE b = 'missing'".exec()?)
+            out.push(sql"UPDATE indexed_items SET b = 'g9' WHERE a = 'k4'".exec()?)
+            out.push(sql"UPDATE indexed_items SET b = 'g3' WHERE b = 'g1'".exec()?)
+            out.push(sql"DELETE FROM indexed_items WHERE b = 'missing'".exec()?)
+            out.push(sql"DELETE FROM indexed_items WHERE a = 'k4'".exec()?)
+            out.push(sql"DELETE FROM indexed_items WHERE b = 'g3'".exec()?)
+            out
+        } catch { _ => fail Failure.Database }
+    }
+}
+
+pub fn PostRow.public(r: PostRow) -> Post {
+    Post { id: r.id, title: r.title.clone(), body: r.body.clone(), published: r.published, big: r.big }
+}
+
+pub fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    [sql.Migration {
+        version: 1i64,
+        name: "create_posts",
+        up: "CREATE TABLE posts(id ${moskito.db.generated_key(dialect)}, title TEXT NOT NULL, body TEXT NOT NULL, published BOOLEAN NOT NULL, big BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE titles(title TEXT PRIMARY KEY, post_id BIGINT NOT NULL REFERENCES posts(id));
+CREATE TABLE indexed_items(id ${moskito.db.generated_key(dialect)}, a TEXT NOT NULL UNIQUE, b TEXT NOT NULL);
+CREATE INDEX idx_indexed_b ON indexed_items(b);",
+    }]
+}
+
+pub bundle App = { Demo.Live, Demo.Http.App }

@@ -1,0 +1,29 @@
+namespace worker.native
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port: u16 = match std.sys.Env.var("PORT") {
+            .Some(s) => {
+                let parsed: Option<u64> = try std.text.parse_u64(s)
+                (parsed ?? 18860u64).to_u16()
+            },
+            .None => 18860u16,
+        }
+        let db_path = std.sys.Env.var("DB_PATH") ?? "worker-native.db"
+        let env_snap = std.sys.Env.snapshot()
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = moskito.db.migrate(worker.app.migrations(sql.Db.dialect()).view_of())?
+            provide {
+                std.sys.Env.Fixed(move env_snap),
+                moskito.web.Log.Stderr,
+                moskito.web.Ids,
+                worker.app.App,
+                moskito.StrictParams(worker.app.Demo.Http.contract()),
+                moskito.web.Stack(.{}),
+            } {
+                moskito.serve(port, worker.app.Demo.Http.contract(), .{})?
+            }
+        }
+        0u8
+    }
+}

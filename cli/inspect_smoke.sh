@@ -78,7 +78,7 @@ s = open(p).read()
 s = s.replace('    // moskito:routes', '    @http.mount(path: "/teams/{team}")\n    fn teams(team: u32, mut r: http.At<Team.Http.Routes>) -> http.Response\n    // moskito:routes')
 s = s.replace('    // moskito:services', '    Team,\n    // moskito:services')
 s = s.replace('    // moskito:handlers', '    fn teams(team: u32, mut r: http.At<Team.Http.Routes>) -> http.Response { Team.Http.handle(mut r) }\n    // moskito:handlers')
-s = s.replace('        // moskito:layers', '        Notes.Live, Team.Live,\n        // moskito:layers')
+s = s.replace('    // moskito:layers', '    Notes.Live, Team.Live,\n    // moskito:layers')
 open(p, 'w').write(s)
 PY
 before=$(cksum app/* workspace.blood package.lock)
