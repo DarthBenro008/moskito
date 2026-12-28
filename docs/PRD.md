@@ -1,6 +1,6 @@
 # Moskito product requirements
 
-**Draft 0.1 · 28 December 2026 · Pre-implementation**
+**Draft 0.2 · 28 December 2026 · Early development**
 
 Moskito is an AI-first, batteries-included backend framework for Blood. A developer or coding agent should be able to enter an unfamiliar project, discover how it works, add a database-backed feature and prove it works using local tools.
 
@@ -19,9 +19,11 @@ Coding agents are the first priority. API consumption follows, then optional fea
 
 ## 2. Decisions we’ve made
 
-1. **Typed queries and lightweight models.** Models describe persisted data. Queries make reads, writes and transaction boundaries explicit. Parameterized SQL remains available for database-specific work. Defer lazy loading, implicit relationship queries and a full ORM.
+1. **Typed queries and lightweight models, built on Blood’s `sql` package.** Blood already provides typed tables, query building, transactions, checksummed migrations and pooling, so Moskito wraps them and does not add its own query builder. It adds what is missing: safe concurrent migrations, portable generated keys, schema comparison, migration previews and drift detection. Models describe persisted data. Queries make reads, writes and transaction boundaries explicit. Parameterized SQL remains available for database-specific work. Defer lazy loading, implicit relationship queries and a full ORM.
 2. **Opinionated defaults with overrides.** A predictable project layout, naming conventions and generated tests give agents a reliable starting point. Projects can override paths and compose handlers manually. Inspection reports the effective configuration.
 3. **Modular packages under one `moskito` namespace and a standalone CLI.** A single entry point exposes optional batteries. HTTP-only applications must be able to omit database drivers. Generated code is ordinary, editable Blood and can run without the CLI.
+4. **Services are the routing syntax.** Routes are declared on a service with `@derive(http.Api)`. Blood’s stored closures cannot carry typed dependencies or failures, so closure routing is not offered.
+5. **Concurrent by default.** Requests run on several threads without the application asking for it, and applications can pass typed messages between threads. Threading modules are separate packages, so an application that skips them pays nothing.
 
 Use Blood’s native types, services, layers, declared dependencies and typed failures wherever practical. Prefer a single typed definition that feeds routing, validation, inspection, testing and documentation. Keep persistence models separate from public input and response types so adding a private column cannot silently publish it.
 
@@ -107,8 +109,8 @@ Example of a focused inspection result, with illustrative paths and identifiers:
 
 - Support method and path routing, groups, parameters, wildcards, ordered middleware, early responses and typed request state. Diagnose conflicting routes during checks.
 - Validate path, query, headers and JSON bodies. Provide JSON, text, HTML, redirect and file responses. Apply configurable request size limits and timeouts.
-- Map typed failures to documented statuses and stable error codes. Distinguish malformed input (400), absent resources (404), unsupported methods (405) and conflicts (409). Unexpected failures return a sanitized 500 with a request ID.
-- A malformed numeric ID on a matched route should yield 400 with a field-level diagnostic. The Blood experiment currently returns 404. Validate the adaptation before committing to a routing API.
+- Map typed failures to documented statuses and stable error codes. Distinguish malformed paths, queries and headers (400), bodies that are not the expected JSON (422), absent resources (404), unsupported methods (405) and conflicts (409). Unexpected failures return a sanitized 500 with a request ID.
+- A malformed numeric ID on a matched route should yield 400 with a field-level diagnostic. Blood returns 404 here, and `moskito.StrictParams` corrects it.
 - Generate OpenAPI from the same contracts used by handlers. Test that declared status codes and response shapes agree with live behavior. Flag removed operations, newly required inputs and incompatible type changes.
 - Support request IDs, structured logs, timing, configurable CORS and secure response headers. Redact credentials, cookies and sensitive fields by default.
 
@@ -126,7 +128,21 @@ Example of a focused inspection result, with illustrative paths and identifiers:
 
 Reviewable migration files are the deployment history. Model changes can propose a migration. Starting a server must never silently mutate a schema. Ambiguous renames require explicit resolution. Destructive operations require an explicit opt-in tied to the reviewed target and plan. Dry runs must leave both schema and data unchanged.
 
-### 4.4 Conventions and verification
+### 4.4 Concurrency
+
+| Capability | Acceptance criteria |
+| --- | --- |
+| Request threads | A slow handler does not delay unrelated requests while a worker thread is free. The thread count is configurable. |
+| Overload | Admission is bounded. Excess requests get 503 with `Retry-After`, never an unbounded queue. |
+| Background work | Handlers can send typed messages to worker threads and continue. A full queue is visible to the sender. |
+| Replies | A sender can wait for a typed result with a timeout. |
+| Shared state | State shared between threads is checked at compile time. Unsafe sharing does not build. |
+| Shutdown | SIGINT and SIGTERM stop new work, finish requests and queued jobs within a limit, then close resources. |
+| Failure | One failed job does not stop its worker. Document that a runtime trap ends the process. |
+
+In-process messages are lost if the process dies. Durable queues that survive a restart remain P1. Tests prove overlap with handlers that wait for each other, not with timing.
+
+### 4.5 Conventions and verification
 
 Use a feature-oriented default layout so an agent can find related code together. Confirm final paths against Blood’s package rules during prototyping.
 
@@ -153,11 +169,11 @@ migrations/
 | Milestone | Deliverable | Exit condition |
 | --- | --- | --- |
 | M0 · Feasibility | Probe Blood routing, metadata extraction, package layout, SQL drivers and migration behavior | Demonstrate one typed database-backed route on both engines with structured inspection and a rollback test |
-| M1 · First working feature | SQLite, HTTP, validation, CLI inspection, migrations and loopback tests | Scaffold and verify a persistent posts feature locally |
+| M1 · First working feature | SQLite, HTTP on several threads, background work, validation, CLI inspection, migrations and loopback tests | Scaffold and verify a persistent posts feature locally |
 | M2 · Database parity | PostgreSQL pooling, transaction tests, schema comparison, migration safeguards and fixtures | Same feature passes on both engines, including failure and recovery cases |
 | M3 · P0 release | Complete CLI, contract export and comparison, diagnostics, docs and agent benchmarks | Pass the release criteria below on a clean checkout |
 
-**P1** adds authentication and sessions, rate limiting, Redis and caching, queues, scheduled tasks, file storage, email, streaming helpers, request replay and deeper impact analysis. For example, `moskito impact users.email` should identify affected routes, queries and tests and disclose blind spots. MCP exposure requires explicitly selected operations, authorization and clear side-effect descriptions.
+**P1** adds authentication and sessions, rate limiting, Redis and caching, durable queues, scheduled tasks, file storage, email, streaming helpers, request replay and deeper impact analysis. For example, `moskito impact users.email` should identify affected routes, queries and tests and disclose blind spots. MCP exposure requires explicitly selected operations, authorization and clear side-effect descriptions.
 
 **P2** explores optional model providers, AI streaming protocols, vector integrations, tool workflows and usage accounting. Prioritize these using real applications.
 
@@ -185,13 +201,9 @@ Measure completion without human intervention, first-pass compilation, elapsed t
 
 ## 7. Questions to resolve before stabilizing the API
 
-The [feasibility findings](feasibility.md) answer most of these.
-
-1. Can Blood expose enough metadata through derives or compiler output? Prototype a typed registry if custom generation is insufficient. Avoid maintaining a second handwritten schema.
-2. Can ergonomic route closures preserve typed dependencies and failures? Test alongside service-based handlers before choosing the default syntax.
-3. Which SQL features and pooling primitives are reliable on the pinned toolchain? Publish a supported type and dialect matrix.
-4. Can the selected routing mechanism distinguish malformed parameters from missing paths without duplicating matching logic?
-5. How will CLI and package versions negotiate metadata changes? Test mismatches and return actionable upgrade instructions.
+1. How will Moskito publish full schemas and source locations? Blood’s derives expose types and routes but no source lines ([findings](feasibility.md)).
+2. Which SQL features and pooling primitives are reliable on the pinned toolchain? Publish a supported type and dialect matrix.
+3. How will CLI and package versions negotiate metadata changes? Test mismatches and return actionable upgrade instructions.
 
 ## References
 

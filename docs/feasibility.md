@@ -25,7 +25,7 @@ Blood also ships more than the PRD assumed: typed tables, a query builder, trans
 - **No effect inference.** A derive cannot see what the implementing layer needs. Effects are declared with `@moskito.effects`, labelled `declared`, and `null` when absent.
 - **`http.serve` stops abruptly.** SIGTERM drops open requests and skips cleanup. The kernel also held the port for 20 to 30 ms after exit, so an immediate restart failed to bind. `moskito.serve` shuts down cleanly, and 20 of 20 immediate restarts then succeeded.
 - **A trap ends the process.** An out-of-range index in one handler stops the whole server. A sanitized 500 for unexpected failures, as the PRD asks, is only possible for declared failures.
-- **Invalid JSON bodies answer 422,** with the field and expected type. The PRD says 400 for malformed input. We should keep Blood's 422 for bodies and reserve 400 for paths, queries and headers.
+- **Invalid JSON bodies answer 422,** with the field and expected type. Moskito keeps this and answers 400 for malformed paths, queries and headers.
 
 ## SQL
 
@@ -54,6 +54,20 @@ Observed on both engines unless noted. Every type below survived insert, find, u
 
 PostgreSQL works locally without TLS using SCRAM. From the source, MD5 is refused, and so are cleartext passwords without TLS. Blood's cryptography is unaudited, so PostgreSQL support cannot be called production-ready yet.
 
+## Concurrency
+
+Blood has OS threads, scoped tasks, typed channels and compile-time checks on shared state, but its default server handles one request at a time. We compared three designs as prototypes on 4 cores, with three 500 ms requests running in the background:
+
+| Design | Median latency of a fast request | 8 requests of 500 ms each | Requests per second, trivial handler |
+| --- | --- | --- | --- |
+| One thread (`http.serve`) | not measured | not measured | 133,000 to 139,000 |
+| 4 threads, each with its own listener | 394 ms | 2.51 s | 51,000 to 72,000 |
+| **`moskito.serve`: one I/O thread, 16 workers** | **3 ms** | **0.51 s** | 58,000 to 68,000 |
+
+Separate listeners tie each connection to one thread, so it waits behind whatever that thread is doing. `moskito.serve` passes requests over a channel to whichever worker is free. The handoff costs throughput when handlers do almost nothing, and pays off as soon as they wait on a database. The load generator shared the machine, so treat throughput as a rough comparison.
+
+With 2 threads and 4 admitted requests, 12 simultaneous slow requests gave 4 successes and 8 clean 503s. After SIGTERM, all running requests finished before the process exited.
+
 ## Binary size
 
 Release builds, in bytes:
@@ -62,12 +76,13 @@ Release builds, in bytes:
 | --- | --- |
 | Router example, HTTP only | 808,600 |
 | Posts with both database drivers, without Moskito | 7,284,184 |
-| Posts with both database drivers and Moskito | 7,316,008 |
+| Posts with both database drivers and Moskito, one thread | 7,316,008 |
+| Posts with both database drivers and Moskito, worker threads | 7,702,936 |
 | Minimal program, no drivers | 101,928 |
 | Minimal program, PostgreSQL driver | 1,776,104 |
 | Minimal program, SQLite driver | 5,379,616 |
 
-Moskito adds about 32 KB, measured against the same program with its features removed. The database drivers are nearly all of the rest, and SQLite is three times the size of PostgreSQL, so an application should link only the one it uses. Choosing the driver at run time, as the posts example does, links both.
+Moskito’s HTTP layers add about 32 KB, measured against the same program with its features removed. Serving on worker threads adds another 387 KB. The database drivers are nearly all of the rest, and SQLite is three times the size of PostgreSQL, so an application should link only the one it uses. Choosing the driver at run time, as the posts example does, links both.
 
 ## What this changes in the plan
 
