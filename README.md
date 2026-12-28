@@ -4,7 +4,7 @@
 
 An AI-first, batteries-included backend framework for Blood. Early development: the API will change.
 
-[Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood)
+[Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood) · [Background jobs example](examples/jobs/main.blood)
 
 | Package | What it adds |
 | --- | --- |
@@ -18,6 +18,7 @@ Each package is separate. An application compiles only what it uses.
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
 blood run posts.main -- inspect     # routes, inputs, errors and declared effects as JSON
 examples/posts/smoke.sh             # live create, restart and read back
+examples/jobs/smoke.sh              # live background jobs, overload and shutdown
 ```
 
 Start a disposable PostgreSQL with:

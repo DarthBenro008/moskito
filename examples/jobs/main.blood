@@ -1,0 +1,67 @@
+namespace jobs
+
+@derive(std.Json)
+struct Email { to: str, subject: str }
+
+@derive(Copy, std.Json)
+struct Count { limit: u64, primes: u64 }
+
+@derive(Copy, Eq, Show)
+enum Failure { Busy, TimedOut }
+
+impl http.Status for Failure {
+    fn status(e: Self) -> u16 { match e { .Busy => 503, .TimedOut => 504 } }
+}
+
+/// Handlers pass typed messages to background threads.
+@derive(http.Api)
+service Jobs {
+    /// Answer at once. A worker sends the email later.
+    @http.post(path: "/emails", status: 202)
+    @http.body(email)
+    fn send(email: Email) -> str fails { Failure }
+
+    /// Wait up to two seconds for a worker to count the primes.
+    @http.get(path: "/primes/{limit}")
+    fn primes(limit: u64) -> Count fails { Failure }
+}
+
+layer Jobs.Queued(emails: std.sync.Sink<Email>, counts: std.sync.Sink<moskito.work.Ask<u64, u64>>): Jobs {
+    fn send(email: Email) -> str fails { Failure } {
+        if emails.try_send(email.clone()).is_ok() { "queued" } else { fail Failure.Busy }
+    }
+
+    fn primes(limit: u64) -> Count fails { Failure } {
+        match moskito.work.ask<u64, u64>(counts, limit, 2000000000) {
+            .Ok(primes) => Count { limit, primes },
+            .Err(.Timeout) => fail Failure.TimedOut,
+            .Err(_) => fail Failure.Busy,
+        }
+    }
+}
+
+fn count_primes(limit: u64) -> u64 {
+    let n: u64 = 0
+    for i in 2..limit + 1 {
+        let d: u64 = 2
+        while d * d <= i && i % d != 0 { d += 1 }
+        if d * d > i { n += 1 }
+    }
+    n
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The server stops first, then each `run` finishes the jobs it already accepted.
+        moskito.work.run<Email, ()>(1, 100, |move email: Email| {
+            std.tasks.sleep(std.time.millis(20)) ?? () // Stands in for a mail provider.
+            std.sys.Stdio.eprintln("sent to ${email.to}")
+        }, |emails: std.sync.Sink<Email>| {
+            moskito.work.run<moskito.work.Ask<u64, u64>, ()>(2, 16, |move job: moskito.work.Ask<u64, u64>| {
+                moskito.work.answer(move job, count_primes)
+            }, |counts: std.sync.Sink<moskito.work.Ask<u64, u64>>| {
+                provide { Jobs.Queued(emails, counts), Jobs.Http.App } { moskito.serve(8080, Jobs.Http.contract(), .{})? }
+            })
+        })
+    }
+}

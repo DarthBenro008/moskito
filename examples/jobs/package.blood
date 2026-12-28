@@ -1,0 +1,9 @@
+Package {
+    name: "jobs"
+    entry: "jobs.main"
+    deps: [
+        Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "moskito.work", caps: [.Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
