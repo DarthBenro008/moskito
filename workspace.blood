@@ -1,5 +1,5 @@
 Workspace {
-    members: ["cli", "moskito", "db", "work", "net", "nethttp", "examples/*"]
+    members: ["cli", "moskito", "db", "work", "net", "nethttp", "web", "examples/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

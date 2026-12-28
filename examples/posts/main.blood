@@ -1,14 +1,10 @@
 namespace posts
 
-/// `posts inspect` prints the contract. `posts migrate` applies migrations. `posts` serves.
+/// `posts migrate` applies migrations. `posts` serves. `moskito inspect` here describes it.
 /// Uses PostgreSQL when `DATABASE_URL` is set, otherwise the SQLite file `posts.db`.
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let cmd = std.sys.Env.arg(0) ?? "serve"
-        if cmd == "inspect" {
-            std.sys.Stdio.write_out(moskito.inspect(Posts.Http.contract(), Posts.effects()))?
-            return 0
-        }
         if std.sys.Env.var("DATABASE_URL") is .Some(url) {
             let pool = sql.pg.Pool.open_url(url)?
             defer pool.close()
@@ -25,6 +21,9 @@ fn run(cmd: str) needs { std.sys.Host, sql.Db, std.tasks.Tasks } fails { std.sys
         let n = moskito.db.migrate(migrations(sql.Db.dialect()))?
         std.sys.Stdio.write_out("applied $n\n")?
     } else {
-        provide { Posts.Sql, Posts.Http.App, moskito.StrictParams(Posts.Http.contract()) } { moskito.serve(8080, Posts.Http.contract(), .{})? }
+        provide {
+            moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
+            moskito.StrictParams(Posts.Http.contract()), moskito.web.Stack(.{})
+        } { moskito.serve(8080, Posts.Http.contract(), .{})? }
     }
 }

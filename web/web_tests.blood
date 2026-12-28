@@ -1,0 +1,121 @@
+namespace moskito.web
+
+@derive(http.Api)
+service Demo {
+    @http.get(path: "/items/{id}")
+    fn get(id: u64) -> str fails { std.NotFound }
+    @http.get(path: "/own")
+    fn own() -> http.Response
+    @http.get(path: "/leak")
+    fn leak() -> http.Response
+    @http.get(path: "/busy")
+    fn busy() -> http.Response
+}
+
+layer Demo.Live: Demo needs { Log, RequestId, std.sys.Clock } {
+    fn get(id: u64) -> str fails { std.NotFound } {
+        if id == 0 { fail std.NotFound {} }
+        log("info", "got\n\"$id\"\u{1b}", [("key", "a\nb")])
+        request_id()
+    }
+    fn own() -> http.Response { http.Response.text(200, "x").with_header("X-Frame-Options", "SAMEORIGIN") }
+    fn leak() -> http.Response { http.problem(500, "password=hunter2 on db7") }
+    fn busy() -> http.Response { http.Response.text(503, "pool on db7 is full").with_header("Retry-After", "3") }
+}
+
+layer Log.Memory(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Log {
+    fn write(line: str) { std.sync.Shared.with_mutex(lines, |mut v: Vec<str>| { v.push(line.clone()) }) }
+}
+
+fn strict() -> Options { Options { cors: http.CorsConfig { allow_origins: ["https://a.example"], allow_credentials: true } } }
+
+test "every answer carries one safe request id, and handlers see the same one" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(strict()) } {
+        let kept = http.call(.Get, "/items/1", "X-Request-Id: a-B_1.2\r\n")
+        assert kept.header(ID) == .Some("a-B_1.2") && body(kept) == "a-B_1.2"
+        let long = "a".repeat(129)
+        for bad in ["", "X-Request-Id: $long\r\n", "X-Request-Id: a b\r\n", "X-Request-Id: a\"b\r\n", "X-Request-Id: a;b\r\n", "X-Request-Id: a/b\r\n"] {
+            let r = http.call(.Get, "/items/1", bad)
+            let id = r.header(ID) ?? ""
+            assert id.len() == 36 && body(r) == id
+        }
+        for path in ["/items/0", "/none", "/leak"] {
+            let r = http.call(.Get, path, "X-Request-Id: same\r\n")
+            assert r.status >= 400 && r.header(ID) == .Some("same") && r.header("X-Content-Type-Options") == .Some("nosniff")
+        }
+        assert http.call(.Delete, "/own", "X-Request-Id: same\r\n").header(ID) == .Some("same")
+        // Nothing is remembered once the request is over.
+        assert request_id() == ""
+    }
+}
+
+test "a server error keeps its cause in the log and out of the response" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(.{}) } {
+        let leak = http.call(.Get, "/leak", "X-Request-Id: r1\r\n")
+        assert leak.content_type == http.PROBLEM_MEDIA_TYPE
+        assert body(leak) == "{\"title\":\"Internal Server Error\",\"status\":500,\"request_id\":\"r1\"}"
+        let busy = http.call(.Get, "/busy")
+        assert busy.status == 503 && busy.header("Retry-After") == .Some("3") && !body(busy).contains("db7")
+    }
+    let seen = std.sync.Shared.with_mutex(lines, |mut v: Vec<str>| { v.clone() })
+    assert seen.len() == 2
+    assert seen[0].contains("hunter2") && seen[0].contains("\"request_id\":\"r1\"") && seen[0].contains("\"level\":\"error\"")
+}
+
+test "log lines stay on one line and leave the query out" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(.{}) } {
+        let _ = http.call(.Get, "/items/7?token=hunter2", "X-Request-Id: r1\r\nAuthorization: Bearer hunter2\r\n")
+        let _ = http.call(.Get, "/none")
+    }
+    let seen = std.sync.Shared.with_mutex(lines, |mut v: Vec<str>| { v.clone() })
+    assert seen.len() == 3
+    for line in seen {
+        assert !line.contains("\n") && !line.contains("\u{1b}") && !line.contains("hunter2")
+        let _ = std.json.Value.parse(line)?
+    }
+    assert seen[0].contains("\"request_id\":\"r1\"") && seen[0].contains("\"key\":\"a\\nb\"")
+    assert seen[1].contains("\"route\":\"/items/{id}\",\"path\":\"/items/7\",\"status\":200")
+    assert seen[2].contains("\"route\":\"\",\"path\":\"/none\",\"status\":404") && seen[2].contains("\"level\":\"warn\"")
+}
+
+test "only listed origins may read answers, errors included" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let ask = "Access-Control-Request-Method: GET\r\n"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(strict()) } {
+        for path in ["/items/1", "/items/0", "/leak"] {
+            let r = http.call(.Get, path, "Origin: https://a.example\r\n")
+            assert r.header("Access-Control-Allow-Origin") == .Some("https://a.example")
+            assert r.header("Access-Control-Expose-Headers") == .Some(ID) && r.header("Vary") == .Some("Origin")
+        }
+        assert http.call(.Options, "/own", "Origin: https://a.example\r\n$ask").status == 204
+        for bad in ["https://a.example.evil.test", "https://xa.example", "http://a.example", "https://a.example:8443", "null", "https://b.a.example"] {
+            assert http.call(.Get, "/items/1", "Origin: $bad\r\n").header("Access-Control-Allow-Origin").is_none()
+            assert http.call(.Options, "/own", "Origin: $bad\r\n$ask").header("Access-Control-Allow-Origin").is_none()
+        }
+    }
+    // Blood itself refuses to send credentials to every origin.
+    let open = Options { cors: http.CorsConfig { allow_origins: ["*"], allow_credentials: true }, log_requests: false }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(open) } {
+        let r = http.call(.Get, "/items/1", "Origin: https://any.test\r\n")
+        assert r.header("Access-Control-Allow-Origin").is_none() || r.header("Access-Control-Allow-Credentials").is_none()
+    }
+}
+
+test "a handler's own header wins and an empty list adds none" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(.{}) } {
+        let own = http.call(.Get, "/own")
+        assert own.header("X-Frame-Options") == .Some("SAMEORIGIN") && own.headers.split("X-Frame-Options").len() == 2
+    }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, Demo.Live, Demo.Http.App, Stack(Options { headers: [] }) } {
+        assert http.call(.Get, "/items/0").header("X-Frame-Options").is_none()
+    }
+}

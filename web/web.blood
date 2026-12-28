@@ -1,0 +1,182 @@
+/// What a public API needs around its handlers: a request ID, one JSON log line per request, CORS,
+/// security headers, and error bodies that never reveal why the server failed.
+///
+/// ```blood
+/// provide {
+///     moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
+///     moskito.StrictParams(contract), moskito.web.Stack(.{})
+/// } { moskito.serve(8080, contract, .{})? }
+/// ```
+namespace moskito.web
+
+pub struct Options {
+    /// Origins that may call from a browser. None by default.
+    pub cors: http.CorsConfig = http.CorsConfig {},
+    /// Added to every response that does not set them.
+    pub headers: Vec<(str, str)> = api_headers(),
+    /// Whether to keep a well-formed `X-Request-Id` the client or proxy sent.
+    pub trust_request_id: bool = true,
+    pub log_requests: bool = true,
+}
+
+/// Safe defaults for JSON. Behind HTTPS, also push `("Strict-Transport-Security", "max-age=31536000")`.
+/// A handler that serves HTML sets its own `Content-Security-Policy`.
+pub fn api_headers() -> Vec<(str, str)> {
+    [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+        ("Referrer-Policy", "no-referrer"),
+    ]
+}
+
+/// Where log lines go, each one JSON object without its newline.
+pub shareable service Log { fn write(line: str) }
+
+/// Writes whole lines, so lines from different threads never mix.
+pub layer Log.Stderr: Log needs { std.sys.Stdio } {
+    fn write(line: str) { std.sys.Stdio.write_err_bytes_no_sigpipe("$line\n") ?? () }
+}
+
+pub shareable service RequestId {
+    fn get() -> str
+    fn enter(id: str)
+    fn leave()
+}
+
+/// The ID of the request this handler is answering, or `""` elsewhere, such as in a forked task.
+pub fn request_id() -> str needs { RequestId } { RequestId.get() }
+
+const SHARDS: u64 = 64
+
+/// Remembers the ID of the request each worker is answering.
+pub layer Ids: RequestId {
+    let shards: Vec<std.sync.Mutex<Vec<(u64, str)>>> = new_shards()
+    defer close_shards(move shards)
+
+    fn get() -> str {
+        let me = worker()
+        shards[me % SHARDS].with({ ids => match ids.find({ x => x.0 == me }) { .Some(x) => x.1.clone(), .None => "" } })
+    }
+    fn enter(id: str) {
+        let me = worker()
+        shards[me % SHARDS].with({ mut ids => ids.push((me, id.clone())) })
+    }
+    fn leave() {
+        let me = worker()
+        shards[me % SHARDS].with({ mut ids => ids.retain({ x => x.0 != me }) })
+    }
+}
+
+fn new_shards() -> Vec<std.sync.Mutex<Vec<(u64, str)>>> {
+    let out = Vec.new_linear<std.sync.Mutex<Vec<(u64, str)>>>()
+    for _ in 0..SHARDS { out.push_linear(std.sync.Mutex.new<Vec<(u64, str)>>([])) }
+    out
+}
+
+fn close_shards(move shards: Vec<std.sync.Mutex<Vec<(u64, str)>>>) {
+    for m in move shards { let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+fn worker() -> u64 {
+    let job = std.tasks.job_id()
+    if job != 0 { job } else { std.perf.thread_id() }
+}
+
+/// Writes a log line carrying the current request's ID. Keep secrets in `std.Redacted`, which
+/// prints as `<REDACTED>`.
+pub fn log(level: str, message: str, fields: [(str, str)] = []) needs { Log, RequestId, std.sys.Clock } {
+    let w = std.json.Writer.new()
+    w.object({ mut w => {
+        w.field_str("time", std.time.format_rfc3339(std.sys.Clock.wall()))
+        w.field_str("level", level)
+        w.field_str("request_id", RequestId.get())
+        w.field_str("message", message)
+        for i in 0..fields.len() { w.field_str(fields[i].0, fields[i].1) }
+    } })
+    Log.write(w.finish())
+}
+
+@derive(std.Json)
+struct Line {
+    time: str, level: str, request_id: str, method: str,
+    /// The pattern that matched, so lines group by route. The query is left out: it may hold secrets.
+    route: str, path: str,
+    status: u16, bytes: u64, duration_us: u64,
+    /// What a server error said before its body was replaced.
+    @std.Json(omit_empty) detail: str = "",
+}
+
+@derive(std.Json)
+struct Problem { title: str, status: u16, request_id: str }
+
+/// Put this last, outside the application and `moskito.StrictParams`.
+pub layer Stack(options: Options): http.App needs { http.App, Log, RequestId, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.sys.Clock.now()
+        let id = req.header(ID) ?? ""
+        if !options.trust_request_id || !valid_id(id) { id = new_id() }
+        RequestId.enter(id)
+        defer RequestId.leave()
+
+        let cors = !options.cors.allow_origins.is_empty()
+        let ans = if cors && req.cors_preflight(options.cors) is .Some(preflight) { preflight } else { http.App.handle(mut req) }
+        let detail = ""
+        if ans.status >= 500 || ans.status < 100 {
+            detail = body(ans)
+            ans = problem(move ans, id)
+        }
+        if cors {
+            req.apply_cors(mut ans, options.cors)
+            if ans.header("Access-Control-Allow-Origin").is_some() { ans = ans.with_added_header("Access-Control-Expose-Headers", ID) }
+        }
+        for (name, value) in options.headers { if ans.header(name).is_none() { ans = ans.with_added_header(name, value) } }
+        ans = ans.with_header(ID, id)
+        if options.log_requests {
+            Log.write(std.json.encode(Line {
+                time: std.time.format_rfc3339(std.sys.Clock.wall()),
+                level: if ans.status >= 500 { "error" } else if ans.status >= 400 { "warn" } else { "info" },
+                request_id: id, method: http.method_name(req.head.method), route: req.pattern.clone(),
+                path: std.text.from_utf8_lossy(req.path()), status: ans.status, bytes: ans.body.len(),
+                duration_us: (std.sys.Clock.now() - start) / 1000, detail,
+            }))
+        }
+        ans
+    }
+}
+
+const ID: str = "X-Request-Id"
+
+/// Time-ordered, so sorting by ID sorts by arrival.
+fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    "${std.Uuid.v7() ?? std.Uuid.v7_from(now / 1000000, 0, now)}"
+}
+
+/// Only characters that are safe in headers, logs and shell commands.
+fn valid_id(id: str) -> bool {
+    let ok = id.len() > 0 && id.len() <= 128
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        ok = ok && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.')
+    }
+    ok
+}
+
+fn body(ans: http.Response) -> str {
+    match ans.body {
+        .Text(text) => text.trim().clone(),
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Empty | .SizedEmpty(_) => "",
+    }
+}
+
+/// The same status and headers with a body that says nothing about the cause.
+fn problem(move ans: http.Response, id: str) -> http.Response {
+    let status = if ans.status >= 500 && ans.status <= 599 { ans.status } else { 500 }
+    let out = http.Response.problem_json(status, Problem { title: http.reason(status), status, request_id: id.clone() })
+    if ans.header("Retry-After") is .Some(wait) { out = out.with_header("Retry-After", wait) }
+    out
+}
