@@ -1,0 +1,30 @@
+namespace posts
+
+/// `posts inspect` prints the contract. `posts migrate` applies migrations. `posts` serves.
+/// Uses PostgreSQL when `DATABASE_URL` is set, otherwise the SQLite file `posts.db`.
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host } {
+        let cmd = std.sys.Env.arg(0) ?? "serve"
+        if cmd == "inspect" {
+            std.sys.Stdio.write_out(moskito.inspect(Posts.Http.contract(), Posts.effects()))?
+            return 0
+        }
+        if std.sys.Env.var("DATABASE_URL") is .Some(url) {
+            let pool = sql.pg.Pool.open_url(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { run(cmd)? }
+        } else {
+            provide { sql.sqlite.Open("posts.db", .{}) } { run(cmd)? }
+        }
+        0
+    }
+}
+
+fn run(cmd: str) needs { std.sys.Host, sql.Db } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    if cmd == "migrate" {
+        let n = sql.migrate(migrations(sql.Db.dialect()))?
+        std.sys.Stdio.write_out("applied $n\n")?
+    } else {
+        provide { Posts.Sql, Posts.Http.App, moskito.StrictParams(Posts.Http.contract()) } { moskito.serve(8080)? }
+    }
+}

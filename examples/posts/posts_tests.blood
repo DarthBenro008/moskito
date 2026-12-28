@@ -1,0 +1,64 @@
+namespace posts
+
+/// The behaviour both databases must show. Expects empty, migrated tables.
+fn behaves() needs { sql.Db } fails { sql.Error, http.ClientError, std.json.Bad } {
+    provide { Posts.Sql, Posts.Http.App, moskito.StrictParams(Posts.Http.contract()), http.Call.Loopback } {
+        let api = Posts.Http.Client { base: "http://local" }
+        let made = api.create(Post.Draft { title: "First", body: "Hello", published: true })?
+        assert api.get(made.id)? == made
+        assert sql"SELECT count(*) FROM posts".scalar<i64>()? == 1
+
+        // The second insert of this transaction fails, so the first must be gone too.
+        let taken = try api.create(Post.Draft { title: "First", body: "Again", published: false })
+        assert taken is .Err(http.ClientError.Response { status: 409, .. })
+        assert sql"SELECT count(*) FROM posts".scalar<i64>()? == 1
+
+        assert http.call(.Get, "/posts/999").status == 404
+        assert http.call(.Get, "/nowhere").status == 404
+        let bad = http.call(.Get, "/posts/abc")
+        assert bad.status == 400
+        let http.Body.Text(text) = bad.body else { assert false; return }
+        let problem = std.json.decode<moskito.FieldProblem>(text)?
+        assert problem.code == "invalid_path_parameter"
+        assert problem.field == "id"
+        assert problem.expected == "i64"
+        assert http.call(.Get, "/posts/99999999999999999999").status == 400
+    }
+}
+
+test "posts on sqlite" {
+    provide { std.sys.Clock.Live, sql.sqlite.MemoryWith(.{ migrations: migrations(.Sqlite) }) } { behaves()? }
+}
+
+@tag("postgres")
+test "posts on postgres" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("TEST_DATABASE_URL") ?? "postgres://postgres:moskito@127.0.0.1:55432/moskito_test"
+        // This test drops tables, so it only touches a database named for testing.
+        assert url.split("?")[0].ends_with("_test")
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("DROP TABLE IF EXISTS titles, posts, schema_migrations")?
+            assert sql.migrate(migrations(.Postgres))? == 1
+            behaves()?
+        }
+    }
+}
+
+test "inspect lists routes, inputs and errors" {
+    let doc = std.json.decode<moskito.Inspection>(moskito.inspect(Posts.Http.contract(), Posts.effects()))?
+    assert doc.ok && doc.schema_version == moskito.SCHEMA_VERSION
+    assert doc.data[0].id == "Posts.get"
+    assert doc.data[0].params[0].location == "path"
+    assert doc.data[1].method == "POST"
+    assert doc.data[1].params[0].type_name == "Draft"
+    assert doc.data[1].errors == ["Failure"]
+    let .Some(effects) = doc.data[1].effects else { assert false; return }
+    assert effects.writes == ["posts", "titles"]
+}
+
+test "undeclared effects are unknown" {
+    let doc = std.json.decode<moskito.Inspection>(moskito.inspect(Posts.Http.contract(), ""))?
+    assert doc.data[0].effects is .None
+}
