@@ -1,4 +1,5 @@
 Workspace {
+    toolchain: "0.0.25"
     members: ["cli", "moskito", "db", "work", "net", "nethttp", "web", "cloudflare", "examples/*", "examples/worker/app", "examples/worker/native"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

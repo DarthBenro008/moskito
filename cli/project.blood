@@ -43,7 +43,7 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
         // The checkout's db test dependencies would pull in both drivers.
         p.add("$name/db/package.blood", r#"Package {
     name: "moskito.db"
-    caps: [.Clock]
+    caps: [.Clock, .Stdio]
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
 }
 "#)
@@ -53,7 +53,7 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
         let impl_name = if pg { "pg" } else { "bsqlite" }
         let caps = if pg { "[.Clock, .Fs, .Net, .Random]" } else { "[.Clock, .Fs, .Stdio]" }
         grant = "\n        Grant { via: [\"sql.$driver\", \"$impl_name\"], caps: $caps }"
-        deps = "\n        Dep { name: \"moskito.db\", caps: [.Clock] }
+        deps = "\n        Dep { name: \"moskito.db\", caps: [.Clock, .Stdio] }
         Dep { name: \"sql\", source: .Blood, caps: [.Clock] }
         Dep { name: \"sql.$driver\", source: .Blood, caps: $caps }"
         errors = ", sql.Error, moskito.db.NotCurrent"
@@ -76,6 +76,7 @@ pub fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
     "
     }
     p.add("$name/workspace.blood", "Workspace {
+    toolchain: \"${pinned(lock)}\"
     members: [\"app\", \"moskito\", \"web\"$members]
     grants: [
         Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }

@@ -1,4 +1,4 @@
 Package {
     name: "moskito.work"
-    caps: [.Scheduler]
+    caps: [.Process, .Scheduler]
 }

@@ -36,7 +36,7 @@ fn cloudflare(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.
 
     let wname = worker_name(main_src)
     runtime(mut p, root, has_db)?
-    let db_deps = if has_db { "\n        Dep { name: \"moskito.db\", caps: [.Clock] }\n        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }" } else { "" }
+    let db_deps = if has_db { "\n        Dep { name: \"moskito.db\", caps: [.Clock, .Stdio] }\n        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }" } else { "" }
     p.add("worker/package.blood", "Package {
     name: \"worker\"
     src: \"src\"

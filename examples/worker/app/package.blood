@@ -3,7 +3,7 @@ Package {
     deps: [
         Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "moskito.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "moskito.db", caps: [.Clock] }
+        Dep { name: "moskito.db", caps: [.Clock, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

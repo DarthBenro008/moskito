@@ -1,6 +1,6 @@
 Package {
     name: "moskito.db"
-    caps: [.Clock]
+    caps: [.Clock, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
     test_deps: [

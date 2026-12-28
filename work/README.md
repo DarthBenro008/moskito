@@ -1,6 +1,6 @@
 # moskito.work
 
-Add `Dep { name: "moskito.work", caps: [.Scheduler] }` and provide
+Add `Dep { name: "moskito.work", caps: [.Process, .Scheduler] }` and provide
 `std.sys.Host` and `std.tasks.PoolTasks` at the entry point. The package uses only Blood's standard library.
 
 ```blood
