@@ -185,6 +185,8 @@ Measure completion without human intervention, first-pass compilation, elapsed t
 
 ## 7. Questions to resolve before stabilizing the API
 
+The [feasibility findings](feasibility.md) answer most of these.
+
 1. Can Blood expose enough metadata through derives or compiler output? Prototype a typed registry if custom generation is insufficient. Avoid maintaining a second handwritten schema.
 2. Can ergonomic route closures preserve typed dependencies and failures? Test alongside service-based handlers before choosing the default syntax.
 3. Which SQL features and pooling primitives are reliable on the pinned toolchain? Publish a supported type and dialect matrix.
@@ -196,4 +198,4 @@ Measure completion without human intervention, first-pass compilation, elapsed t
 - [Blood language and toolchain](https://github.com/anomalyco/blood)
 - [Blood HTTP package](https://github.com/anomalyco/blood/tree/dev/pkg/http)
 - [Blood package and capability model](https://github.com/anomalyco/blood/blob/dev/docs/guide/packages.md)
-- [Local experiment dependency lock](../examples/router/package.lock)
+- [Workspace dependency lock](../package.lock)
