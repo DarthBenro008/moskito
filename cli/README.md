@@ -13,7 +13,7 @@ blood run app.main -- db migrate
 PORT=8000 blood run app.main
 ```
 
-`new` accepts `--moskito <checkout>`, defaulting to `MOSKITO_ROOT`, then the checkout that `install.sh` built from, then the current directory. Blood path dependencies must belong to the workspace. Until Moskito is published, new projects get a source snapshot of the required packages and the matching Blood dependencies from the checkout's lockfile. The copied `moskito/LICENSE` is Moskito's MIT notice. Commit these with the app. Updating the checkout does not update a generated project.
+`new` accepts `--moskito <checkout>`, defaulting to `MOSKITO_ROOT`, then the checkout that `install.sh` built from, then the current directory. Blood path dependencies must belong to the workspace. Until Moskito is published, new projects get a source snapshot of the required packages and the matching Blood dependencies from the checkout's lockfile. The copied `moskito/LICENSE` is Moskito's MIT notice. Commit these with the app. To update them later, commit your work, then run `moskito upgrade` in the project: it replaces only `moskito/`, `web/` and `db/`, and lists every file first with `--dry-run`.
 
 - `--db sqlite` (default) uses the file `DATABASE_PATH`, named after the project unless set.
 - `--db postgres` needs `DATABASE_URL`. Generated database tests need `TEST_DATABASE_URL`, a disposable database ending in `_test`. Without one, run `blood test --skip-tag postgres`.

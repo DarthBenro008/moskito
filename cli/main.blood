@@ -1,6 +1,6 @@
 namespace moskito.cli
 
-const USAGE: str = "Use moskito new <name> [--db sqlite|postgres|none] [--moskito <checkout>] or moskito generate resource <name> <field:type>... [--dry-run] [--json]"
+const USAGE: str = "Use moskito new <name> [--db sqlite|postgres|none] [--moskito <checkout>] or moskito upgrade [--moskito <checkout>] [--dry-run] [--json] or moskito generate resource <name> <field:type>... [--dry-run] [--json]"
 
 @derive(std.Json)
 struct Report {
@@ -21,7 +21,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let command = args.get_cloned(0) ?? ""
-        if command != "new" && command != "generate" { return answer(args)? }
+        if command != "new" && command != "generate" && command != "upgrade" { return answer(args)? }
         let r = try { run(args, checkout())? } catch {
             Usage { message } => Report { ok: false, code: "usage", message },
             Refusal { message } => Report { ok: false, code: "refused", message },
@@ -34,6 +34,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         } else {
             for path in r.create { std.sys.Stdio.write_out("create $path\n")? }
             for edit in r.edits { std.sys.Stdio.write_out("$edit\n")? }
+            if r.message != "" { std.sys.Stdio.write_out("${r.message}\n")? }
         }
         if r.ok { 0 } else if r.code == "usage" { 2 } else { 1 }
     }
@@ -86,9 +87,34 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
             std.sys.Fs.write_atomic(MAIN, p.updated)?
         }
         return p.report
+    } else if words.len() > 0 && words[0] == "upgrade" {
+        if words.len() != 1 && (words.len() != 3 || words[1] != "--moskito") { fail Usage { message: USAGE } }
+        upgrade(mut p, if words.len() == 3 { words[2].clone() } else { std.sys.Env.var("MOSKITO_ROOT") ?? checkout.clone() })?
+        return p.report
     } else { fail Usage { message: USAGE } }
     if !p.report.dry_run { publish(p)? }
     p.report
+}
+
+/// Replace the copy of the framework in this project. Nothing in `app/` changes.
+fn upgrade(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let app = read("app/package.blood")?
+    let fresh = Plan {}
+    project(mut fresh, "app", if app.contains("\"sql.pg\"") { "postgres" } else if app.contains("\"sql.sqlite\"") { "sqlite" } else { "none" }, root)?
+    let paths = [x.replace("app/", "") for x in fresh.report.create]
+    for dir in ["moskito", "web", "db"] {
+        for file in std.sys.Fs.list(dir) ?? [] {
+            if !paths.contains("$dir/${file.name}") { p.report.edits.push("$dir/${file.name} is no longer part of Moskito. Delete it if you did not add it.") }
+        }
+        for i in 0..paths.len() {
+            if !paths[i].starts_with("$dir/") || (std.sys.Fs.read_text(paths[i]) ?? "") == fresh.contents[i] { continue }
+            p.report.edits.push("replace ${paths[i]}")
+            if p.report.dry_run { continue }
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write_atomic(paths[i], fresh.contents[i])?
+        }
+    }
+    if p.report.edits.is_empty() { p.report.message = "Up to date." } else { p.report.message = "Run blood pkg lock, blood check and blood test." }
 }
 
 // Link a fully written sibling into place. Unlike rename, link refuses an existing target.

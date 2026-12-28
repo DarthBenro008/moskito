@@ -59,3 +59,25 @@ test "a missing registration marker leaves the app intact" {
         assert read(MAIN)? == before && std.sys.Fs.list("app")?.len() == 2
     }
 }
+
+test "upgrade replaces the framework and nothing else" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture()?
+        for dir in ["src", "src/moskito", "src/web", "src/db", "db", "moskito"] { std.sys.Fs.create_dir(dir)? }
+        for file in ["LICENSE", "package.lock", "moskito/package.blood", "moskito/moskito.blood", "moskito/serve.blood", "web/package.blood", "web/web.blood",
+            "db/db.blood", "db/command.blood", "db/diff.blood", "db/plan.blood", "db/risk.blood", "db/schema.blood", "db/testing.blood"] {
+            std.sys.write_text("src/$file", "new $file")?
+        }
+        std.sys.write_text("db/db.blood", "old")?
+        std.sys.write_text("db/gone.blood", "old")?
+        std.sys.write_text("moskito/serve.blood", "new moskito/serve.blood")?
+        let main = read(MAIN)?
+        let seen = run(["upgrade", "--moskito", "src", "--dry-run"])?
+        assert seen.edits.contains("replace db/db.blood") && !seen.edits.contains("replace moskito/serve.blood") && read("db/db.blood")? == "old"
+        let done = run(["upgrade", "--moskito", "src"])?
+        assert done.edits == seen.edits && read("db/db.blood")? == "new db/db.blood" && read("web/web.blood")? == "new web/web.blood"
+        assert read("db/gone.blood")? == "old" && read(MAIN)? == main && !present("package.lock")? && !present(".gitignore")?
+        let again = run(["upgrade", "--moskito", "src"])?
+        assert again.edits.len() == 1
+    }
+}
