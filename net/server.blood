@@ -1,0 +1,199 @@
+namespace moskito.net
+
+@derive(Copy)
+pub struct Options {
+    threads: u64 = 1,
+    connections: u64 = 4096,
+    limits: Limits = Limits {},
+    idle_ms: u32 = 30000,
+    read_ms: u32 = 10000,
+    write_ms: u32 = 60000,
+    drain_ms: u32 = 5000,
+    poll_only: bool = false,
+}
+
+priv const TICK: u64 = 50000000
+priv struct Conn {
+    fd: i32,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    decoder: Decoder = Decoder {},
+    offset: u64 = 0,
+    read_until: u64 = 0,
+    write_until: u64 = 0,
+    idle_until: u64,
+    reading: bool = false,
+    sending: bool = false,
+    closing: bool = false,
+    eof: bool = false,
+    abort: bool = false,
+    cancelled: bool = false,
+    pausing: bool = false,
+    /// Refused while the client may still be sending. Closing now would reset the connection and could
+    /// destroy the reply, so stop writing and discard input until the client closes too.
+    linger: bool = false,
+}
+
+priv const LINGER_MS: u64 = 1000
+
+priv fn finished(c: Conn) -> bool {
+    c.abort || (c.closing && !c.sending && c.tx.is_empty() && (c.eof || !c.linger))
+}
+
+priv struct Loop {
+    cfg: Options,
+    slots: Vec<Conn> = [],
+    free: Vec<u64> = [],
+    date: std.bytes.Bytes = std.bytes.Bytes.new(),
+    second: i64 = -1,
+    drain: u64 = 0,
+}
+
+priv fn tick(mut l: Loop, now: u64, stop: bool) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    if t.ns / 1000000000 != l.second {
+        l.date = date_line(t)
+        l.second = t.ns / 1000000000
+    }
+    if stop && l.drain == 0 { l.drain = now + l.cfg.drain_ms.to_u64() }
+}
+
+priv fn add(mut l: Loop, fd: i32, now: u64) -> Option<u64> needs { std.sys.Net } {
+    let c = Conn { fd, idle_until: now + l.cfg.idle_ms.to_u64() }
+    if l.drain == 0 {
+        if (try l.free.pop()) is .Ok(i) { l.slots[i] = move c ; return .Some(i) }
+        if l.slots.len() < l.cfg.connections {
+            l.slots.push(move c)
+            return .Some(l.slots.len() - 1)
+        }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+    .None
+}
+
+priv fn release(mut l: Loop, i: u64) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(l.slots[i].fd))
+    l.slots[i] = Conn { fd: -1, idle_until: 0 }
+    l.free.push(i)
+}
+
+priv fn expired(c: Conn, now: u64, drain: u64) -> bool {
+    (drain != 0 && (now >= drain || (c.write_until == 0 && c.rx.is_empty()))) ||
+    (if c.write_until != 0 { now >= c.write_until } else if c.read_until != 0 { now >= c.read_until }
+     else { c.rx.is_empty() && now >= c.idle_until })
+}
+
+priv fn Conn.reject(mut c: Conn, date: [u8], status: u16) {
+    c.closing = true
+    c.linger = true
+    c.rx.clear()
+    write_response(mut c.tx, date, Head { close: true }, false, Response { status })
+}
+
+priv fn respond(mut c: Conn, cfg: Options, date: [u8], now: u64) needs { Handler } {
+    let at = 0u64
+    while at < c.rx.len() && !c.closing && c.tx.len() < 65536 {
+        let s = c.rx.view_range(at, c.rx.len())
+        let used = match try decode(mut c.decoder, s, cfg.limits) {
+            .Ok(count) => count,
+            .Err(e) => { c.reject(date, e.status) ; break },
+        }
+        let h = c.decoder.head
+        if used == 0 {
+            // A head has one deadline, so it cannot be trickled. A body only has to keep arriving.
+            if c.read_until == 0 || h.end != 0 { c.read_until = now + cfg.read_ms.to_u64() }
+            if h.expect {
+                c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                c.decoder.head.expect = false
+            }
+            break
+        }
+        let method = s[0..h.method]
+        let body = if h.chunked { c.decoder.decoded.view_of() } else { s[h.end..used] }
+        let r = Handler.handle(method, s[h.method+1..h.target], s[0..h.end], body)
+        if !valid(r) { c.reject(date, 500) ; break }
+        write_response(mut c.tx, date, h, std.bytes.eq(method, "HEAD"), r)
+        c.closing = h.close
+        c.read_until = 0
+        c.decoder = Decoder {}
+        at += used
+    }
+    if !c.linger { c.rx.consume(at) }
+    if !c.tx.is_empty() { c.write_until = now + cfg.write_ms.to_u64() }
+    if c.eof && c.tx.is_empty() { c.closing = true }
+}
+
+priv fn sent(mut c: Conn, n: u64, cfg: Options, date: [u8], now: u64) needs { Handler, std.sys.Net } {
+    c.offset += n
+    c.write_until = now + cfg.write_ms.to_u64()
+    if c.offset == c.tx.len() {
+        c.tx.clear()
+        c.offset = 0
+        c.write_until = 0
+        c.read_until = 0
+        c.idle_until = now + cfg.idle_ms.to_u64()
+        if c.linger {
+            c.read_until = now + LINGER_MS
+            let f = std.os.from_raw(c.fd)
+            std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+        } else if !c.rx.is_empty() || c.eof { respond(mut c, cfg, date, now) }
+    }
+}
+
+priv fn reactor(addr: std.sys.SocketAddr, cfg: Options, stop: std.sync.Atomic<u64>)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 2048, reuse_addr: true, reuse_port: cfg.threads > 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let l = Loop { cfg }
+    defer cleanup(l)
+    tick(mut l, std.sys.Clock.now() / 1000000, false)
+    if !cfg.poll_only && std.os.linux() {
+        if std.sys.Net.native_fd(listener) is .Some(fd) {
+            if std.sys.Uring.open(fd) is .Some(r) {
+                run_ring(move r, fd, mut l, stop)?
+                return
+            }
+        }
+    }
+    run_poll(listener, mut l, stop)?
+}
+
+pub fn serve(addr: std.sys.SocketAddr, options: Options = Options {})
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } requires options.threads > 0 && options.connections >= options.threads {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let stop = std.sync.Atomic.new(0u64)
+    let failure: Option<std.sys.IoError> = .None
+    let next = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<(), std.sys.IoError>, std.tasks.NoError>>()
+        for _ in 0..options.threads {
+            tasks.push_linear(fork {
+                let i = next.fetch_add(1, .Relaxed)
+                let cfg = options
+                cfg.connections = options.connections / options.threads
+                if i < options.connections % options.threads { cfg.connections += 1 }
+                let result = try reactor(addr, cfg, stop)
+                stop.store(1, .Release)
+                result
+            })
+        }
+        while stop.load(.Acquire) == 0 {
+            match try std.sys.Signals.wait(signals, .Some(TICK)) {
+                .Ok(.None) => (),
+                .Ok(.Some(_)) => break,
+                .Err(e) => { failure = .Some(e.clone()) ; break },
+            }
+        }
+        stop.store(1, .Release)
+        for task in move tasks { if task.join_ok() is .Err(e) { failure = .Some(e.clone()) } }
+    }
+    if failure is .Some(e) { fail e }
+}
+
+priv fn cleanup(l: Loop) needs { std.sys.Net } {
+    for c in l.slots { if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+}

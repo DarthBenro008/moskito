@@ -1,0 +1,122 @@
+namespace moskito.net
+
+// 0 = accept, 1 = timer, 2 = cancellation acknowledgement. Each socket owns one
+// receive and at most one send. Only their terminal CQEs allow descriptor reuse.
+priv fn progress(mut r: std.sys.Uring, mut c: Conn, id: u64) -> bool needs { std.sys.Net } {
+    if finished(c) {
+        if !c.cancelled {
+            if c.reading { let _ = r.push_cancel_recv(id, 2) }
+            if c.sending { let _ = r.push_cancel_send(id, 2) }
+            c.cancelled = true
+        }
+        return !c.reading && !c.sending
+    }
+    // Bound read-ahead while the previous output is in flight. A cancellation
+    // can race positive completions, so consume those before rearming.
+    let paused = (c.sending || !c.tx.is_empty()) && c.rx.len() >= 65536
+    if paused && c.reading && !c.pausing { c.pausing = r.push_cancel_recv(id, 2) }
+    let arm = !paused && !c.reading && (!c.closing || c.linger) && !c.eof
+    if !arm && (c.sending || c.tx.is_empty()) { return false }
+    let f = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    if std.sys.Net.native_fd(f) is .Some(fd) {
+        if arm {
+            c.reading = r.push_recv_mshot(fd, id)
+            if !c.reading { c.abort = true }
+        }
+        if !c.sending && !c.tx.is_empty() {
+            let buf = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+            match r.push_send(fd, move buf, c.offset, id) {
+                .Queued => c.sending = true,
+                .Full { buf: b } => c.tx = move b,
+                .Empty { .. } => c.abort = true,
+            }
+        }
+    } else { c.abort = true }
+    false
+}
+
+priv fn complete(mut r: std.sys.Uring, mut c: Conn, e: std.sys.UringCqe, cfg: Options, date: [u8], now: u64)
+    needs { Handler, std.sys.Net } {
+    if e.has_send_buf {
+        c.sending = false
+        c.tx = r.take_send_buf()
+        if e.res <= 0 { c.abort = true }
+        if !c.abort { sent(mut c, e.res.to_u64(), cfg, date, now) }
+        return
+    }
+    c.reading = (e.flags & std.sys.URING_CQE_F_MORE) != 0
+    if (e.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
+        let bid = (e.flags >> 16).to_u16()
+        if e.res > 0 && !c.closing && !c.abort {
+            r.copy_buf_into(bid, e.res.to_u32(), mut c.rx)
+            if c.pausing && c.rx.len() > 262144 { c.abort = true }
+        }
+        r.recycle_buf(bid)
+    }
+    if e.res == 0 { c.eof = true }
+    // ENOBUFS terminates the multishot. Recycle this batch and arm it again.
+    if e.res < 0 && e.res != -105 && !(c.pausing && e.res == -std.os.ECANCELED) { c.abort = true }
+    if !c.reading { c.pausing = false }
+    if !c.sending && !c.abort && c.tx.is_empty() { respond(mut c, cfg, date, now) }
+}
+
+priv fn room(mut r: std.sys.Uring) fails { std.sys.IoError } {
+    while r.sq_pending_count() >= 500 {
+        if r.submit_and_wait(0) <= 0 { fail std.sys.io(.Other { code: 5 }, "ring submit") }
+    }
+}
+
+priv fn run_ring(move r: std.sys.Uring, listener: std.sys.NativeSocketFd, mut l: Loop, stop: std.sync.Atomic<u64>)
+    needs { Handler, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    defer r.close()
+    let next_tick = 0u64
+    let timer = false
+    let accepting = 0u64
+    let starved = false
+    let cfg = l.cfg
+    loop {
+        room(mut r)?
+        // Blood 0.0.25 exposes only single-shot accept. Maintain a small batch.
+        while accepting < 8 && !starved && l.drain == 0 && r.push_accept(listener, 0) { accepting += 1 }
+        if !timer { timer = r.push_timeout(TICK, 1) }
+        if r.submit_and_wait(1) < 0 { fail std.sys.io(.Other { code: 5 }, "ring wait") }
+        let now = std.sys.Clock.now() / 1000000
+        if now >= next_tick {
+            next_tick = now + TICK / 1000000
+            starved = false
+            tick(mut l, now, stop.load(.Acquire) != 0)
+            if l.drain != 0 && accepting != 0 { let _ = r.push_cancel_accept(0, 2) }
+            for i in 0..l.slots.len() {
+                if l.slots[i].fd < 0 { continue }
+                if expired(l.slots[i], now, l.drain) { l.slots[i].abort = true }
+                room(mut r)?
+                if progress(mut r, mut l.slots[i], i + 3) { release(mut l, i) }
+            }
+        }
+        for _ in 0..256 {
+            room(mut r)?
+            let e = r.pop_cqe()
+            if !e.ok { break }
+            if e.user_data == 1 { timer = false ; continue }
+            if e.user_data == 2 { continue }
+            if e.user_data == 0 {
+                accepting -= 1
+                if e.res >= 0 {
+                    if add(mut l, e.res, now) is .Some(i) {
+                        let f = std.os.from_raw(e.res)
+                        if std.sys.Net.native_fd(f) is .Some(fd) { r.tune_tcp(fd) }
+                        let _ = std.os.into_raw(move f)
+                        let _ = progress(mut r, mut l.slots[i], i + 3)
+                    }
+                } else { starved = true } // Out of descriptors, most likely. Retry at the next tick.
+                continue
+            }
+            let i = e.user_data - 3
+            complete(mut r, mut l.slots[i], e, cfg, l.date.view_of(), now)
+            if progress(mut r, mut l.slots[i], e.user_data) { release(mut l, i) }
+        }
+        r.commit_cq()
+        if l.drain != 0 && l.slots.len() == l.free.len() { break }
+    }
+}

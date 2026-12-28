@@ -1,0 +1,26 @@
+namespace moskito.nethttp
+
+@derive(http.Api)
+priv service Greeting { @http.get(path: "/") fn hello() -> str }
+
+priv layer Live: Greeting {
+    fn hello() -> str { "Hello, World!" }
+}
+
+test "generated App receives buffered requests" {
+    provide { Live, Greeting.Http.App } {
+        let router = http.compile_app()?
+        provide { Adapter(router) } {
+            let r = moskito.net.Handler.handle("GET", "/", "GET / HTTP/1.1\r\nHost: h\r\n\r\n", "")
+            assert r.status == 200
+            assert r.body is .Text("Hello, World!")
+        }
+    }
+}
+
+test "response fields remain separate" {
+    let r = convert(http.Response.text(200, "ok").with_header("X-One", "first").with_header("X-Two", "second"))
+    assert r.headers.len() == 2
+    assert r.headers[0].value == "first"
+    assert r.headers[1].value == "second"
+}

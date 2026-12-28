@@ -1,0 +1,49 @@
+namespace moskito.nethttp
+
+/// Run a buffered HTTP App, including generated Http.App layers.
+pub fn serve(addr: std.sys.SocketAddr, options: moskito.net.Options = moskito.net.Options {})
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_app()?
+    provide { Adapter(router) } { moskito.net.serve(addr, options)? }
+}
+
+priv layer Adapter(router: http.Router): moskito.net.Handler needs { http.App } {
+    fn handle(_method: [u8], _target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
+        let parsed = try http.parse_head(head, head.len)
+        let h = match parsed {
+            .Ok(value) => value,
+            .Err(e) => return moskito.net.Response { status: e.status },
+        }
+        let rx = std.bytes.Bytes.with_capacity(head.len + body.len)
+        rx.push_bytes(head)
+        rx.push_bytes(body)
+        let req = http.Request.from_wire(http.WireRequest {
+            head: h, body: std.bytes.Span { off: head.len.to_u32(), len: body.len.to_u32() },
+        }, move rx)
+        convert(http.dispatch(router, mut req))
+    }
+}
+
+priv fn convert(move response: http.Response) -> moskito.net.Response {
+    let http.Response { status, content_type, headers, body } = move response
+    let out: Vec<moskito.net.Header> = []
+    let lines: [u8] = headers
+    let i = 0u64
+    while i < lines.len {
+        let end = std.bytes.find_byte(lines, i, lines.len, 13)
+        let colon = std.bytes.find_byte(lines, i, end, 58)
+        if colon == end || end + 1 >= lines.len || lines[end+1] != 10 { return moskito.net.Response { status: 500 } }
+        out.push(moskito.net.Header {
+            name: std.bytes.to_str(lines[i..colon]) ?? "",
+            value: std.bytes.to_str(std.bytes.trim_ascii(lines[colon+1..end])) ?? "",
+        })
+        i = end + 2
+    }
+    let data: moskito.net.Body = match move body {
+        .Text(s) => .Text(move s),
+        .Bytes(b) => .Bytes(move b),
+        .Empty | .SizedEmpty(_) => .Text(""),
+    }
+    moskito.net.Response { status, content_type: move content_type, headers: move out, body: move data }
+}

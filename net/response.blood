@@ -1,0 +1,81 @@
+namespace moskito.net
+
+pub service Handler {
+    /// All slices borrow this request. The head includes the request line and the final CRLF.
+    fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> Response
+}
+
+pub struct Header { name: str, value: str }
+
+pub enum Body { Text(str), Bytes(Vec<u8>) }
+
+pub struct Response {
+    status: u16 = 200,
+    content_type: str = "text/plain",
+    headers: Vec<Header> = [],
+    body: Body = .Text(""),
+}
+
+priv fn date_line(t: std.time.Timestamp) -> std.bytes.Bytes {
+    let d = std.time.utc(t)
+    let out = std.bytes.Bytes.with_capacity(37)
+    out.push_str("Date: ")
+    out.push_str(std.time.weekday_short(std.time.weekday(d.date)))
+    out.push_str(", ")
+    pair(mut out, d.date.day)
+    out.push_byte(32)
+    out.push_str(std.time.month_short(d.date.month))
+    out.push_byte(32)
+    out.push_u64(d.date.year.to_u64())
+    out.push_byte(32)
+    pair(mut out, d.time.hour)
+    out.push_byte(58)
+    pair(mut out, d.time.minute)
+    out.push_byte(58)
+    pair(mut out, d.time.second)
+    out.push_str(" GMT\r\n")
+    out
+}
+
+priv fn pair(mut out: std.bytes.Bytes, n: u8) {
+    out.push_byte(48 + n / 10)
+    out.push_byte(48 + n % 10)
+}
+
+priv fn valid(r: Response) -> bool {
+    if r.status < 200 || r.status > 599 || !field(r.content_type) { return false }
+    for h in r.headers {
+        if !token(h.name) || !field(h.value) || same(h.name, "Content-Length") ||
+            same(h.name, "Transfer-Encoding") || same(h.name, "Connection") || same(h.name, "Date") { return false }
+    }
+    true
+}
+
+priv fn write_response(mut out: std.bytes.Bytes, date: [u8], h: Head, head_only: bool, r: Response) {
+    if h.old { out.push_str("HTTP/1.0 ") } else { out.push_str("HTTP/1.1 ") }
+    if r.status == 200 { out.push_str("200 OK\r\n") }
+    else {
+        out.push_u64(r.status.to_u64())
+        out.push_str(" \r\n")
+    }
+    out.push_bytes(date)
+    if h.close { out.push_str("Connection: close\r\n") }
+    else if h.old { out.push_str("Connection: keep-alive\r\n") }
+    if !r.content_type.is_empty() {
+        out.push_str("Content-Type: ")
+        out.push_str(r.content_type)
+        out.push_str("\r\n")
+    }
+    for header in r.headers {
+        out.push_str(header.name)
+        out.push_str(": ")
+        out.push_str(header.value)
+        out.push_str("\r\n")
+    }
+    if r.status == 204 || r.status == 304 { out.push_str("\r\n") ; return }
+    let body: [u8] = match r.body { .Text(s) => s, .Bytes(b) => b.view_of() }
+    out.push_str("Content-Length: ")
+    out.push_u64(if r.status == 205 { 0 } else { body.len })
+    out.push_str("\r\n\r\n")
+    if !head_only && r.status != 205 { out.push_bytes(body) }
+}

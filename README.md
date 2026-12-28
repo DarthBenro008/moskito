@@ -11,6 +11,8 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 | [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, route and effect inspection |
 | [`moskito.db`](db/db.blood) | Migrations that are safe when replicas start together, portable generated keys |
 | [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
+| [`moskito.net`](net/README.md) | Experimental HTTP/1.1 server with its own io_uring engine, for handlers that never block ([measurements](net/BENCHMARK.md)) |
+| [`moskito.nethttp`](nethttp/app.blood) | Runs typed services on `moskito.net` |
 
 Each package is separate. An application compiles only what it uses.
 
@@ -18,6 +20,7 @@ Each package is separate. An application compiles only what it uses.
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
 blood run posts.main -- inspect     # routes, inputs, errors and declared effects as JSON
 examples/posts/smoke.sh             # live create, restart and read back
+python3 net/live.py                 # live server suite: limits, slow clients, refused requests
 examples/jobs/smoke.sh              # live background jobs, overload and shutdown
 ```
 

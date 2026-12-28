@@ -1,0 +1,93 @@
+namespace moskito.net
+
+// Level-triggered, with exactly one interest. Pause reads until queued bytes drain.
+priv fn ready(mut c: Conn, cfg: Options, date: [u8], now: u64)
+    needs { std.sys.Net, Handler } fails { std.sys.IoError } {
+    let f = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    if c.tx.is_empty() {
+        if std.sys.Net.recv_upto(f, mut c.rx, 16384)? == 0 { c.closing = true ; c.eof = true ; return }
+        if c.linger { c.rx.clear() ; return }
+        respond(mut c, cfg, date, now)
+    }
+    if !c.tx.is_empty() {
+        let n = std.sys.Net.send_from(f, c.tx, c.offset)?
+        if n == 0 { c.abort = true ; return }
+        sent(mut c, n, cfg, date, now)
+    }
+}
+
+priv fn detach(mut p: std.sys.Poller, mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut p, l.slots[i].fd) ?? ()
+    release(mut l, i)
+}
+
+priv fn run_poll(listener: std.os.Fd, mut l: Loop, stop: std.sync.Atomic<u64>)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    let read = std.sys.Interest.of(.Readable)
+    let write = std.sys.Interest.of(.Writable)
+    let raw = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 0 }, read)?
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick = 0u64
+    let accepting = true
+    let cfg = l.cfg
+    loop {
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(TICK))?
+        let now = std.sys.Clock.now() / 1000000
+        for e in events {
+            if e.token.raw == 0 {
+                for _ in 0..64 {
+                    match try std.sys.Net.accept_nonblocking(listener) {
+                        .Err(e) => {
+                            // Out of descriptors, most likely. The listener stays ready, so stop
+                            // watching it until the next tick instead of spinning.
+                            if !(e.kind is .WouldBlock) {
+                                std.sys.Poll.deregister(mut p, raw)?
+                                accepting = false
+                            }
+                            break
+                        },
+                        .Ok(f) => {
+                            let fd = std.os.into_raw(move f)
+                            if add(mut l, fd, now) is .Some(i) {
+                                std.sys.Poll.register(mut p, fd, std.sys.Token { raw: i+1 }, read)?
+                            }
+                        },
+                    }
+                }
+                continue
+            }
+            let i = e.token.raw - 1
+            if l.slots[i].fd < 0 { continue }
+            let reading = l.slots[i].tx.is_empty()
+            if (try ready(mut l.slots[i], cfg, l.date.view_of(), now)) is .Err(err) {
+                if !(err.kind is .WouldBlock) { l.slots[i].abort = true }
+            }
+            let empty = l.slots[i].tx.is_empty()
+            if finished(l.slots[i]) { detach(mut p, mut l, i) }
+            else if reading != empty {
+                std.sys.Poll.modify(mut p, l.slots[i].fd, e.token, if empty { read } else { write })?
+            }
+        }
+        if now >= next_tick {
+            next_tick = now + TICK / 1000000
+            if l.drain == 0 && stop.load(.Acquire) != 0 {
+                if accepting { std.sys.Poll.deregister(mut p, raw)? }
+                tick(mut l, now, true)
+            } else {
+                tick(mut l, now, false)
+                if !accepting && l.drain == 0 {
+                    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 0 }, read)?
+                    accepting = true
+                }
+            }
+            for i in 0..l.slots.len() {
+                if l.slots[i].fd >= 0 && expired(l.slots[i], now, l.drain) { detach(mut p, mut l, i) }
+            }
+        }
+        if l.drain != 0 && l.free.len() == l.slots.len() { break }
+    }
+}

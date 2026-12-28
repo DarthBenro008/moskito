@@ -1,0 +1,61 @@
+namespace moskito.net
+
+test "framing survives every split" {
+    for text in ["GET / HTTP/1.1\r\nHost: h\r\n\r\n", "HEAD / HTTP/1.0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc",
+        "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\na\r\n2;x=y\r\nbc\r\n0\r\nX-Extra: ok\r\n\r\n"] {
+        let s: [u8] = text
+        assert s.len > 0
+        for i in 0..s.len {
+            let d = Decoder {}
+            assert decode(mut d, s[0..i], Limits {})? == 0
+            assert decode(mut d, s, Limits {})? == s.len
+            if d.head.chunked { assert std.bytes.eq(d.decoded.view_of(), "abc") }
+        }
+    }
+}
+
+test "ambiguous framing is never dispatched at any split" {
+    for line in ["Content-Length: 0\r\nContent-Length: 0", "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: 0\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked\r\ncontent-length: 0",
+        "Transfer-Encoding: chunked, chunked", "Transfer-Encoding: gzip", "Host: other", " Foo: b",
+        "X: a\r\n\tmore", "X: a\nb", "X: a\rb", "X : a", "Content-Length: +1", "Content-Length: 0, 0",
+        "Content-Length: 18446744073709551616", "Transfer-Encoding: chunked\r\n\r\nZ",
+        "Transfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 1"] {
+        let text = "POST / HTTP/1.1\r\nHost: a\r\n${line}\r\n\r\nGET / HTTP/1.1\r\nHost: b\r\n\r\n"
+        let s: [u8] = text
+        assert s.len > 0
+        for i in 0..s.len {
+            let d = Decoder {}
+            if (try decode(mut d, s[0..i], Limits {})) is .Ok(n) {
+                assert n == 0
+                assert (try decode(mut d, s, Limits {})) is .Err
+            }
+        }
+    }
+}
+
+test "limits and unsafe response fields" {
+    let d = Decoder {}
+    assert (try decode(mut d, "GET /xx HTTP/1.0\r\n\r\n", Limits { target: 2 })) is .Err
+    d = Decoder {}
+    assert (try decode(mut d, "GET / HTTP/1.0\r\n\r\n", Limits { header: 8 })) is .Err
+    d = Decoder {}
+    assert (try decode(mut d, "POST / HTTP/1.0\r\nContent-Length: 3\r\n\r\n", Limits { body: 2 })) is .Err
+    assert !valid(Response { content_type: "text/plain\r\nX: injected" })
+    assert !valid(Response { headers: [Header { name: "X", value: "a\nb" }] })
+    assert !valid(Response { headers: [Header { name: "Content-Length", value: "100" }] })
+}
+
+test "random header split agrees with one pass" (seed: u64, mut t: std.Tape) {
+    let s = std.bytes.Bytes.new()
+    s.push_str("POST / HTTP/1.1\r\nHost: a\r\n")
+    s.push_bytes(t.bytes(80).view_of())
+    s.push_str("\r\n\r\n")
+    let a = Decoder {}
+    let b = Decoder {}
+    let whole = decode(mut a, s.view_of(), Limits {}) ?? 999u64
+    let part = decode(mut b, s.view_range(0, t.pick(s.len())), Limits {}) ?? 999u64
+    if part == 0 { assert (decode(mut b, s.view_of(), Limits {}) ?? 999u64) == whole }
+    else { assert part == whole }
+}

@@ -1,0 +1,14 @@
+namespace nethello
+
+layer Hello: moskito.net.Handler {
+    fn handle(_method: [u8], target: [u8], _head: [u8], _body: [u8]) -> moskito.net.Response {
+        if std.bytes.eq(target, "/") { moskito.net.Response { body: .Text("Hello, World!") } }
+        else { moskito.net.Response { status: 404 } }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Hello } {
+        moskito.net.serve(std.sys.SocketAddr.localhost(9204))?
+    }
+}
