@@ -10,7 +10,7 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 | --- | --- |
 | [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, declared effects |
 | [`moskito.web`](web/web.blood) | Request IDs, one JSON log line per request, CORS, security headers, server errors that keep their cause out of the response |
-| [`moskito.db`](db/db.blood) | Migrations that are safe when replicas start together, portable generated keys |
+| [`moskito.db`](db/README.md) | Migrations with a preview, a risk rating and approval of destructive changes, safe when replicas start together. Isolated test databases |
 | [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
 | [`moskito.net`](net/README.md) | Experimental HTTP/1.1 server with its own io_uring engine, worker threads for blocking handlers, and streaming ([measurements](net/BENCHMARK.md)) |
 | [`moskito.nethttp`](nethttp/app.blood) | Runs typed services on `moskito.net` |

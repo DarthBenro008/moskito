@@ -1,0 +1,151 @@
+/// A typed description of a live database, the same shape for every engine.
+namespace moskito.db
+
+/// `generated` is "", "identity", "stored" or "virtual". For computed columns `default` holds the
+/// expression on PostgreSQL. SQLite does not report it.
+@derive(Eq, Show, std.Json)
+pub struct Column {
+    pub name: str,
+    @std.Json(rename: "type") pub ty: str,
+    pub nullable: bool,
+    pub default: Option<str>,
+    pub generated: str,
+}
+
+/// `columns` holds expressions too, and "x DESC" for descending order. `filter` is the WHERE of a partial index.
+@derive(Eq, Show, std.Json)
+pub struct Index { pub name: str, pub method: str, pub unique: bool, pub columns: Vec<str>, pub filter: str }
+
+@derive(Eq, Show, std.Json)
+pub struct ForeignKey { pub columns: Vec<str>, pub table: str, pub references: Vec<str>, pub on_delete: str, pub on_update: str }
+
+/// Unique constraints have no names here, because SQLite does not keep them.
+@derive(Eq, Show, std.Json)
+pub struct Table {
+    pub name: str,
+    pub columns: Vec<Column>,
+    pub primary_key: Vec<str>,
+    pub unique: Vec<Vec<str>>,
+    pub indexes: Vec<Index>,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+/// Tables of the current schema by name. Views, triggers, functions and CHECK constraints are not
+/// included, and neither are `schema_migrations`, engine tables or tables owned by extensions.
+@derive(Eq, Show, std.Json)
+pub struct Schema { pub tables: Vec<Table> }
+
+pub fn Schema.table(s: Schema, name: str) -> Option<view Table> {
+    match s.tables.find_index({ t => t.name == name }) { .Some(i) => s.tables.get_view(i), .None => .None }
+}
+
+pub fn Table.column(t: Table, name: str) -> Option<view Column> {
+    match t.columns.find_index({ c => c.name == name }) { .Some(i) => t.columns.get_view(i), .None => .None }
+}
+
+/// Read the live schema in a read-only transaction. Nothing is written or locked against writers.
+pub fn schema() -> Schema needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Schema {
+        provide { sql.InTx(tx.id()) } { read_schema()? }
+    })?
+}
+
+/// `schema` inside the caller's transaction.
+priv fn read_schema() -> Schema needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Sqlite { return read_sqlite()? }
+    let found = std.json.decode<Schema>(sql.scalar<str>(pg_schema(), [])?) ?? fail sql.Error.Decode
+    for t in mut found.tables { for c in mut t.columns { c.ty = normal_type(c.ty, .Postgres) } }
+    found
+}
+
+/// One statement, so the description is a single consistent snapshot.
+priv fn pg_schema() -> str { r#"
+SELECT json_build_object('tables', coalesce(json_agg(t ORDER BY t.name COLLATE "C"), '[]'))::text FROM (SELECT
+  c.relname AS name,
+  (SELECT coalesce(json_agg(json_build_object(
+      'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'nullable', NOT a.attnotnull,
+      'default', pg_get_expr(d.adbin, d.adrelid),
+      'generated', CASE WHEN a.attidentity <> '' THEN 'identity' WHEN a.attgenerated = 's' THEN 'stored'
+                        WHEN a.attgenerated = 'v' THEN 'virtual' ELSE '' END) ORDER BY a.attnum), '[]')
+     FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS columns,
+  coalesce((SELECT names(x.conrelid, x.conkey) FROM pg_constraint x WHERE x.conrelid = c.oid AND x.contype = 'p'), '[]') AS primary_key,
+  (SELECT coalesce(json_agg(u.cols ORDER BY u.cols::text COLLATE "C"), '[]')
+     FROM (SELECT names(x.conrelid, x.conkey) AS cols FROM pg_constraint x WHERE x.conrelid = c.oid AND x.contype = 'u') u) AS unique,
+  (SELECT coalesce(json_agg(json_build_object(
+      'name', ic.relname, 'method', am.amname, 'unique', i.indisunique,
+      'columns', (SELECT json_agg(pg_get_indexdef(i.indexrelid, k, true) || CASE WHEN i.indoption[k - 1] & 1 = 1 THEN ' DESC' ELSE '' END ORDER BY k)
+                    FROM generate_series(1, i.indnkeyatts::int) k),
+      'filter', coalesce(pg_get_expr(i.indpred, i.indrelid), '')) ORDER BY ic.relname COLLATE "C"), '[]')
+     FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
+    WHERE i.indrelid = c.oid AND NOT EXISTS (SELECT 1 FROM pg_constraint x WHERE x.conindid = i.indexrelid AND x.contype IN ('p', 'u'))) AS indexes,
+  (SELECT coalesce(json_agg(f.fk ORDER BY f.fk::text COLLATE "C"), '[]') FROM (SELECT json_build_object(
+      'columns', names(x.conrelid, x.conkey), 'references', names(x.confrelid, x.confkey),
+      'table', CASE WHEN r.relnamespace = c.relnamespace THEN '' ELSE r.relnamespace::regnamespace || '.' END || r.relname,
+      'on_delete', action(x.confdeltype), 'on_update', action(x.confupdtype)) AS fk
+     FROM pg_constraint x JOIN pg_class r ON r.oid = x.confrelid WHERE x.conrelid = c.oid AND x.contype = 'f') f) AS foreign_keys
+FROM pg_class c
+WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())
+  AND c.relkind IN ('r', 'p') AND c.relname <> 'schema_migrations'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e')) t
+"#
+    .replace("names(x.conrelid, x.conkey)", "(SELECT json_agg(a.attname ORDER BY k.n) FROM unnest(x.conkey) WITH ORDINALITY k(num, n) JOIN pg_attribute a ON a.attrelid = x.conrelid AND a.attnum = k.num)")
+    .replace("names(x.confrelid, x.confkey)", "(SELECT json_agg(a.attname ORDER BY k.n) FROM unnest(x.confkey) WITH ORDINALITY k(num, n) JOIN pg_attribute a ON a.attrelid = x.confrelid AND a.attnum = k.num)")
+    .replace("action(x.confdeltype)", "(CASE x.confdeltype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set null' WHEN 'd' THEN 'set default' WHEN 'r' THEN 'restrict' ELSE 'no action' END)")
+    .replace("action(x.confupdtype)", "(CASE x.confupdtype WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set null' WHEN 'd' THEN 'set default' WHEN 'r' THEN 'restrict' ELSE 'no action' END)") }
+
+@derive(sql.Row) priv struct Lite.Object { name: str, sql: str }
+@derive(sql.Row) priv struct Lite.Column { name: str, @sql.Row(column: "type") ty: str, notnull: i64, dflt_value: Option<str>, pk: i64, hidden: i64 }
+@derive(sql.Row) priv struct Lite.Index { name: str, unique: i64, origin: str, partial: i64 }
+@derive(sql.Row) priv struct Lite.Term { name: Option<str>, desc: i64, key: i64 }
+@derive(sql.Row) priv struct Lite.Fk { id: i64, table: str, from: str, to: Option<str>, on_update: str, on_delete: str }
+
+priv fn quote(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+priv fn read_sqlite() -> Schema needs { sql.Db } fails { sql.Error } {
+    let out = Schema { tables: [] }
+    let objects = sql.query_as<Lite.Object>("SELECT name, coalesce(sql, '') AS sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name <> 'schema_migrations' ORDER BY name", [])?
+    let made = sql.query_as<Lite.Object>("SELECT name, coalesce(sql, '') AS sql FROM sqlite_schema WHERE type = 'index'", [])?
+    for o in objects {
+        let t = Table { name: o.name.clone(), columns: [], primary_key: [], unique: [], indexes: [], foreign_keys: [] }
+        let columns = sql.query_as<Lite.Column>("PRAGMA table_xinfo(${quote(o.name)})", [])?
+        let keys = columns.filter { c => c.pk > 0 }
+        for c in columns {
+            let ty = normal_type(c.ty, .Sqlite)
+            t.columns.push(Column {
+                name: c.name.clone(),
+                // A lone INTEGER primary key is the row id, which is never NULL.
+                nullable: c.notnull == 0 && !(c.pk > 0 && keys.len() == 1 && ty == "integer"),
+                ty,
+                default: c.dflt_value.clone(),
+                generated: if c.hidden == 3 { "stored" } else if c.hidden == 2 { "virtual" } else { "" },
+            })
+        }
+        keys.sort_by { a, b => a.pk.cmp(b.pk) }
+        t.primary_key = [c.name.clone() for c in keys]
+        for i in sql.query_as<Lite.Index>("PRAGMA index_list(${quote(o.name)})", [])? {
+            if i.origin == "pk" { continue }
+            let terms = sql.query_as<Lite.Term>("PRAGMA index_xinfo(${quote(i.name)})", [])?
+            let names = ["${x.name ?? "(expression)"}${if x.desc == 1 { " DESC" } else { "" }}" for x in terms if x.key == 1]
+            if i.origin == "u" { t.unique.push(names); continue }
+            let filter = ""
+            if i.partial == 1 && made.find_index({ m => m.name == i.name }) is .Some(at) { filter = after_where(made[at].sql) }
+            t.indexes.push(Index { name: i.name.clone(), method: "btree", unique: i.unique == 1, columns: names, filter })
+        }
+        let last = -1
+        for f in sql.query_as<Lite.Fk>("PRAGMA foreign_key_list(${quote(o.name)})", [])? {
+            if f.id != last {
+                last = f.id
+                t.foreign_keys.push(ForeignKey { columns: [], table: f.table.clone(), references: [], on_delete: std.text.lower(f.on_delete), on_update: std.text.lower(f.on_update) })
+            }
+            let at = t.foreign_keys.len() - 1
+            t.foreign_keys[at].columns.push(f.from.clone())
+            if f.to is .Some(to) { t.foreign_keys[at].references.push(to.clone()) }
+        }
+        t.unique.sort_by { a, b => std.text.join(a, ",").cmp(std.text.join(b, ",")) }
+        t.indexes.sort_by { a, b => a.name.cmp(b.name) }
+        t.foreign_keys.sort_by { a, b => "$a".cmp("$b") }
+        out.tables.push(t)
+    }
+    out
+}

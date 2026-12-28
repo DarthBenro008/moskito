@@ -1,0 +1,105 @@
+/// Compare two schemas.
+namespace moskito.db
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Action {
+    Add, Drop, Change,
+    /// One thing disappeared and an identical one appeared: `before` and `after` are the two names.
+    /// It may be a rename or a loss. Both are also listed as `Drop` and `Add`.
+    PossibleRename,
+}
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Object { Table, Column, PrimaryKey, Unique, Index, ForeignKey }
+
+/// One difference. `before` and `after` describe the object on each side and are empty when absent.
+@derive(Eq, Show, std.Json)
+pub struct Change { pub action: Action, pub object: Object, pub table: str, pub name: str, pub before: str, pub after: str }
+
+pub fn Change.text(c: Change) -> str {
+    let what = match c.object {
+        .Table => "table ${c.table}", .Column => "column ${c.table}.${c.name}", .PrimaryKey => "primary key of ${c.table}",
+        .Unique => "unique (${c.name}) on ${c.table}", .Index => "index ${c.name} on ${c.table}", .ForeignKey => "foreign key (${c.name}) on ${c.table}",
+    }
+    match c.action {
+        .Add => "add $what: ${c.after}", .Drop => "drop $what: ${c.before}",
+        .Change => "change $what: ${c.before} -> ${c.after}",
+        .PossibleRename => "ambiguous: is ${c.before} renamed to ${c.after}, or is ${c.before} lost? (${if c.object is .Table { "tables" } else { "columns of ${c.table}" }})",
+    }
+}
+
+priv struct Item { object: Object, table: str, name: str, text: str }
+
+pub fn Column.text(c: Column) -> str {
+    let s = c.ty.clone()
+    if !c.nullable { s.push(" not null") }
+    if c.generated != "" { s.push(" generated ${c.generated}") }
+    if c.default is .Some(d) { s.push(" default $d") }
+    s
+}
+
+priv fn items(s: Schema) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for t in s.tables {
+        let columns = std.text.join(["${c.name} ${c.text()}" for c in t.columns], ", ")
+        out.push(Item { object: .Table, table: t.name.clone(), name: "", text: columns })
+        for c in t.columns { out.push(Item { object: .Column, table: t.name.clone(), name: c.name.clone(), text: c.text() }) }
+        if !t.primary_key.is_empty() { out.push(Item { object: .PrimaryKey, table: t.name.clone(), name: "", text: std.text.join(t.primary_key, ", ") }) }
+        for u in t.unique { let k = std.text.join(u, ", "); out.push(Item { object: .Unique, table: t.name.clone(), name: k.clone(), text: k }) }
+        for i in t.indexes {
+            out.push(Item { object: .Index, table: t.name.clone(), name: i.name.clone(), text: "${if i.unique { "unique " } else { "" }}${i.method} (${std.text.join(i.columns, ", ")})${if i.filter == "" { "" } else { " where ${i.filter}" }}" })
+        }
+        for f in t.foreign_keys {
+            out.push(Item { object: .ForeignKey, table: t.name.clone(), name: std.text.join(f.columns, ", "),
+                text: "${f.table}(${std.text.join(f.references, ", ")}) on delete ${f.on_delete} on update ${f.on_update}" })
+        }
+    }
+    out
+}
+
+/// What turns `from` into `to`, in a fixed order. Column order is ignored.
+pub fn diff(from: Schema, to: Schema) -> Vec<Change> {
+    let a = items(from)
+    let b = items(to)
+    let out: Vec<Change> = []
+    one_sided(a, b, to, .Drop, mut out)
+    one_sided(b, a, from, .Add, mut out)
+    for x in a {
+        // Tables are compared through their parts. Repeated keys are compared as a set above.
+        if x.object is .Table || x.object is .ForeignKey { continue }
+        if find(b, x) is .Some(i) && b[i].text != x.text { out.push(change(.Change, x, x.text, b[i].text)) }
+    }
+    let gone = out.filter { c => c.action is .Drop }
+    let new = out.filter { c => c.action is .Add }
+    for g in gone {
+        for n in new {
+            let columns = g.object is .Column && n.object is .Column && g.table == n.table
+            let tables = g.object is .Table && n.object is .Table
+            if (columns || tables) && g.before == n.after {
+                let (before, after) = if tables { (g.table.clone(), n.table.clone()) } else { (g.name.clone(), n.name.clone()) }
+                out.push(Change { action: .PossibleRename, object: g.object, table: g.table.clone(), name: "", before, after })
+            }
+        }
+    }
+    out
+}
+
+/// Same object. Two foreign keys may use the same columns, so their target is part of the key.
+priv fn find(xs: [Item], x: Item) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i].object == x.object && xs[i].table == x.table && xs[i].name == x.name && (!(x.object is .ForeignKey) || xs[i].text == x.text) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn change(action: Action, x: Item, before: str, after: str) -> Change {
+    Change { action, object: x.object, table: x.table.clone(), name: x.name.clone(), before: before.clone(), after: after.clone() }
+}
+
+/// Items of `a` missing from `b`. The parts of a table that is itself missing are left out.
+priv fn one_sided(a: [Item], b: [Item], other: Schema, action: Action, mut out: Vec<Change>) {
+    for x in a {
+        if find(b, x).is_some() || (!(x.object is .Table) && other.table(x.table).is_none()) { continue }
+        out.push(if action is .Drop { change(action, x, x.text, "") } else { change(action, x, "", x.text) })
+    }
+}

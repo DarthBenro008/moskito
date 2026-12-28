@@ -1,0 +1,131 @@
+namespace moskito.db
+
+/// Settings for a database of the test server.
+fn server(name: str) -> sql.pg.PoolConfig needs { std.sys.Env } fails { pg.Error } {
+    let url = std.sys.Env.var("TEST_DB_DATABASE_URL") ?? "postgres://postgres:moskito@127.0.0.1:55432/moskito_db_test"
+    let c = pg.Config.from_url(url)?
+    c.database = name.clone()
+    sql.pg.PoolConfig { pg: c, max_size: 4, acquire_timeout_ms: 5000 }
+}
+
+/// Make a database that only one test uses. `sql.Db` is the server's `postgres` database.
+fn create(name: str) -> sql.pg.PoolConfig needs { sql.Db, std.sys.Env } fails { pg.Error, sql.Error } {
+    assert name.starts_with("moskito_plan_") && name.ends_with("_test")
+    let _ = sql.exec("DROP DATABASE IF EXISTS $name WITH (FORCE)", [])?
+    let _ = sql.exec("CREATE DATABASE $name", [])?
+    server(name)?
+}
+
+fn destroy(name: str) needs { sql.Db } { let _ = sql.exec("DROP DATABASE IF EXISTS $name WITH (FORCE)", []) ?? 0 }
+
+@tag("postgres")
+test "plan, guard, drift and recovery on PostgreSQL" {
+    provide { std.sys.Host } { provide { sql.pg.Open(server("postgres")?) } {
+        let config = create("moskito_plan_main_test")?
+        defer destroy("moskito_plan_main_test")
+        // One connection is enough, so nothing waits for itself.
+        config.max_size = 1
+        provide { sql.pg.Open(config) } { provide { ScratchDb } {
+            exercise_plan()?
+            commands()?
+            assert plan(base(.Postgres))?.target.starts_with("moskito_plan_main_test at ")
+        } }
+    } }
+}
+
+@tag("postgres")
+test "PostgreSQL types, identities and names survive a comparison with a replay" {
+    provide { std.sys.Host } { provide { sql.pg.Open(server("postgres")?) } {
+        let config = create("moskito_plan_types_test")?
+        defer destroy("moskito_plan_types_test")
+        provide { sql.pg.Open(config) } { provide { ScratchDb } {
+            let all = [step(1, "CREATE TYPE mood AS ENUM ('good', 'bad');
+CREATE TABLE \"Odd name\"(a INT4, b INT, PRIMARY KEY(b, a));
+CREATE TABLE kinds(id BIGSERIAL PRIMARY KEY, m mood DEFAULT 'good', n numeric(10,2)[], t timestamptz(3) DEFAULT now(), lower_id text GENERATED ALWAYS AS ('x' || 'y') STORED, a INT, b INT, FOREIGN KEY(b, a) REFERENCES \"Odd name\"(b, a) ON UPDATE SET NULL);
+CREATE UNIQUE INDEX kinds_expr ON kinds(lower(lower_id), a DESC); CREATE INDEX kinds_hash ON kinds USING hash (a)")]
+            let _ = migrate(all)?
+            assert drift(all)?.is_clean()
+            let s = schema()?
+            assert s.tables[0].name == "Odd name" && s.tables[0].primary_key == ["b", "a"]
+            let k = s.tables[1]
+            assert [c.ty.clone() for c in k.columns] == ["bigint", "mood", "numeric(10,2)[]", "timestamptz(3)", "text", "integer", "integer"]
+            assert k.columns[4].generated == "stored" && k.indexes[0].columns == ["lower(lower_id)", "a DESC"] && k.indexes[1].method == "hash"
+            assert k.foreign_keys[0].columns == ["b", "a"] && k.foreign_keys[0].on_update == "set null"
+            // Such SQL could reach the live tables from the temporary schema, so it does not run there.
+            for up in ["ALTER TABLE public.kinds DROP COLUMN a", "ALTER TABLE kinds ALTER COLUMN a SET DEFAULT nextval('public.kinds_id_seq')", "DO $$$$ BEGIN DROP TABLE kinds; END $$$$", "DROP SCHEMA public CASCADE"] {
+                let p = plan([all[0].clone(), step(2, up)])?
+                assert p.pending[0].changes.is_empty() && p.reasons[0].contains("cannot run in a temporary schema") && p.needs_approval() && p.blocked == "" && p.drift.is_clean()
+            }
+            assert schema()? == s
+        } }
+    } }
+}
+
+@tag("postgres")
+test "planning on PostgreSQL waits for no lock, and a change while waiting is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { sql.pg.Open(server("postgres")?) } {
+        let config = create("moskito_plan_locks_test")?
+        defer destroy("moskito_plan_locks_test")
+        provide { sql.pg.Open(config) } { provide { ScratchDb } {
+            let d = start()?
+            let all = with(d, [step(3, "ALTER TABLE posts DROP COLUMN body")])
+            // This writer would make every ALTER of `posts` wait.
+            let writer = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(writer) } { let _ = sql.exec("INSERT INTO posts(title) VALUES('open')", [])? }
+            let p = plan(all)?
+            assert p.pending[0].changes.len() == 1
+            sql.Db.rollback(writer)?
+
+            two_runners(1, || { applied_or_error(all, p.approval) })
+
+            // Another migrator holds the lock and changes the schema, so the reviewed plan is stale.
+            let more = with(d, [all[2].clone(), step(4, "DROP TABLE notes")])
+            let approval = plan(more)?.approval
+            let other = sql.Db.begin(.Immediate)?
+            provide { sql.InTx(other) } { lock_migrations()? }
+            let refused = scope {
+                let task = fork { refusal(more, approval) ?? "error" }
+                let waiting = 0
+                for _ in 0..200 {
+                    waiting = sql.scalar<i64>("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted", []) ?? 0
+                    if waiting == 1 { break }
+                    let _ = sql.exec("SELECT pg_sleep(0.01)", []) ?? 0
+                }
+                provide { sql.InTx(other) } { let _ = sql.exec("CREATE TABLE extra(id int)", []) ?? 0 }
+                sql.Db.commit(other) ?? ()
+                task.join_ok()
+            }
+            assert refused == "changed"
+            assert schema()?.table("notes").is_some()
+        } }
+    } }
+}
+
+@tag("postgres")
+test "a test database on PostgreSQL is isolated and refuses other databases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { sql.pg.Open(server("postgres")?) } {
+        let config = create("moskito_plan_fixture_test")?
+        defer destroy("moskito_plan_fixture_test")
+        provide { sql.pg.Open(config) } {
+            two_runners(2, || { let r: Option<()> = try isolated(base(.Postgres)); if r.is_some() { 1 } else { 100 } })
+        }
+        provide { sql.pg.Open(server("postgres")?) } {
+            assert (try { isolated(base(.Postgres))?; false } catch { NotATest.Name => true, e => fail e })
+        }
+    } }
+}
+
+@tag("postgres")
+test "a refused login reports the failure without the password" {
+    provide { std.sys.Host } {
+        let bad = server("moskito_plan_absent_test")?
+        bad.pg.password = SECRET.clone()
+        provide { sql.pg.Open(bad) } { provide { ScratchDb } {
+            let all: Vec<Vec<str>> = [["plan", "--json"], ["migrate", "--json"], ["schema"]]
+            for args in all {
+                let (status, text) = output(args, base(.Postgres))?
+                assert status == 1 && (text == "" || text.contains("\"code\":\"database\""))
+            }
+        } }
+    }
+}

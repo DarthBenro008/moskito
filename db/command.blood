@@ -1,0 +1,108 @@
+/// The `db` commands that an application offers from its own `main`.
+namespace moskito.db
+
+const USAGE: str = "Use db schema, db diff, db plan or db migrate [--dry-run] [--approve <hash>]. All accept --json."
+
+priv struct Reply { code: str = "ok", message: str = "", data: str = "null", text: str = "" }
+
+/// Run `db <args>` and return the exit status: 0 for success, 1 for a refusal or failure, 2 for wrong usage.
+///
+///     schema                               the live schema
+///     diff                                 drift: edited history and manual changes. Drift exits 1
+///     plan                                 pending migrations with SQL, effect and risk
+///     migrate [--dry-run] [--approve HASH] apply them. A dry run is `plan`
+///
+/// With `--json`, stdout holds one object: schema_version, ok, code, message, data. Neither form
+/// contains a password or connection URL. Arguments are never repeated for the same reason.
+pub fn command(args: Vec<str>, migrations: [sql.Migration]) -> u8 needs { sql.Db, Scratch, std.sys.Stdio } fails { std.sys.IoError } {
+    let json = args.contains("--json")
+    let r = try { run(args, migrations)? } catch {
+        Refused { code, message, plan } => Reply { code, message, data: std.json.encode(plan), text: plan.text() },
+        Failed { version, error, last_completed, rolled_back, next } => {
+            let f = Failed { version, error, last_completed, rolled_back, next }
+            Reply { code: "failed", message: f.text(), data: std.json.encode(f) }
+        },
+        e => Reply { code: "database", message: "The database refused or did not answer: $e. Check that it runs and that DATABASE_URL is right." },
+    }
+    let ok = r.code == "ok"
+    if json {
+        std.sys.Stdio.write_out("{\"schema_version\":1,\"ok\":$ok,\"code\":${std.json.encode(r.code)},\"message\":${std.json.encode(r.message)},\"data\":${r.data}}\n")?
+    } else {
+        if r.text != "" { std.sys.Stdio.write_out(r.text)? }
+        if !ok { std.sys.Stdio.eprintln(r.message) } else if r.message != "" { std.sys.Stdio.write_out("${r.message}\n")? }
+    }
+    if ok { 0 } else if r.code == "usage" { 2 } else { 1 }
+}
+
+priv fn run(args: Vec<str>, migrations: [sql.Migration]) -> Reply needs { sql.Db, Scratch } fails { Refused, Failed, sql.Error } {
+    let what = if args.is_empty() { "" } else { args[0].clone() }
+    let approval = ""
+    let dry = false
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--approve" && what == "migrate" && i + 1 < args.len() && args[i+1] != "" && !args[i+1].starts_with("-") { approval = args[i+1].clone(); i += 1 }
+        else if args[i] == "--dry-run" && what == "migrate" { dry = true }
+        else if args[i] != "--json" { what = "" }
+        i += 1
+    }
+    if what == "schema" {
+        let s = schema()?
+        let none = Schema { tables: [] }
+        return Reply { data: std.json.encode(s), text: lines([c.text()[4..].clone() for c in diff(none, s)], "") }
+    }
+    if what == "diff" {
+        let d = drift(migrations)?
+        let code = if d.is_clean() { "ok" } else if d.unverified != "" { "unverified" } else { "drift" }
+        let message = match code { "ok" => "No drift.", "drift" => "The database does not match the applied migrations.", _ => "Manual changes could not be ruled out." }
+        return Reply { code, message, data: std.json.encode(d), text: d.text() }
+    }
+    if what == "plan" || what == "migrate" && dry {
+        let p = plan(migrations)?
+        return Reply { data: std.json.encode(p), text: p.text() }
+    }
+    if what == "migrate" {
+        let done = apply(migrations, approval)?
+        let list = std.text.join(["$v" for v in done], ", ")
+        return Reply { message: if done.is_empty() { "Nothing to apply." } else { "Applied $list." }, data: "{\"applied\":${std.json.encode(done)}}" }
+    }
+    Reply { code: "usage", message: USAGE }
+}
+
+priv fn lines(xs: [str], indent: str) -> str {
+    let s = ""
+    for x in xs { s.push("$indent$x\n") }
+    s
+}
+
+priv fn numbers(label: str, xs: [i64]) -> str {
+    if xs.is_empty() { "" } else { "$label: ${std.text.join(["$x" for x in xs], ", ")}\n" }
+}
+
+pub fn Drift.text(d: Drift) -> str {
+    let s = numbers("Edited after they were applied", d.modified)
+    s.push(numbers("Applied, but not in this program", d.missing))
+    s.push(numbers("Older than an applied migration", d.out_of_order))
+    if d.unverified != "" { s.push("Manual changes could not be checked: ${d.unverified}\n") }
+    if !d.schema.is_empty() { s.push("Changed by hand:\n${lines([c.text() for c in d.schema], "  ")}") }
+    s
+}
+
+pub fn Plan.text(p: Plan) -> str {
+    let s = "Target: ${p.target} (${p.dialect})\nApplied: ${if p.applied.is_empty() { "none" } else { std.text.join(["${a.version} ${a.name}" for a in p.applied], ", ") }}\n${p.drift.text()}"
+    if p.pending.is_empty() { s.push("Nothing is pending.\n") }
+    for m in p.pending {
+        s.push("\n${m.version} ${m.name}\n")
+        for f in m.statements { s.push("  [${risk_name(f.risk)}] ${f.sql}\n${lines(f.reasons, "    ")}") }
+        if !m.changes.is_empty() { s.push("  Effect:\n${lines([c.text() for c in m.changes], "    ")}") }
+    }
+    if !p.pending.is_empty() { s.push("\nRisk: ${risk_name(p.risk)}\n${lines(p.reasons, "  ")}") }
+    if p.blocked != "" { s.push("Blocked: ${p.blocked}\n") }
+    else if p.needs_approval() { s.push("To apply exactly this: db migrate --approve ${p.approval}\n") }
+    s
+}
+
+priv fn risk_name(r: Risk) -> str { match r { .Safe => "safe", .Caution => "caution", .Unknown => "unknown", .Destructive => "destructive" } }
+
+pub fn Failed.text(f: Failed) -> str {
+    "${if f.version == 0 { "The transaction" } else { "Migration ${f.version}" }} failed: ${f.error}. ${f.next} Last completed migration: ${if f.last_completed == 0 { "none" } else { "${f.last_completed}" }}. Rolled back: ${if f.rolled_back.is_empty() { "none" } else { std.text.join(["$v" for v in f.rolled_back], ", ") }}."
+}

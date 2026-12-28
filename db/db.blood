@@ -9,20 +9,65 @@ pub fn generated_key(dialect: sql.Dialect) -> str {
 /// Any fixed number works, as long as every process migrating one database uses the same.
 const LOCK_KEY: i64 = 7885648377716961024
 
+/// Wait for other migrators. The lock belongs to the current transaction, so it cannot outlive a crash.
+/// SQLite needs no extra lock: `tx_write` starts with BEGIN IMMEDIATE.
+priv fn lock_migrations() needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        let _ = sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock($LOCK_KEY) AS locked) s".scalar<i64>()?
+    }
+}
+
 /// `sql.migrate`, safe to call from several processes at once, such as replicas starting together.
 /// One applies the pending migrations while the others wait and then find nothing to do.
 ///
-/// All pending migrations share one transaction, so they apply together or not at all. The lock
-/// belongs to that transaction and cannot outlive a crash. Waiting longer than the pool's or
-/// SQLite's busy timeout fails with `sql.Error`.
+/// All pending migrations share one transaction, so they apply together or not at all. Waiting
+/// longer than the pool's or SQLite's busy timeout fails with `sql.Error`.
+///
+/// It applies whatever is pending without a review. `apply` refuses destructive changes.
 pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
-    // SQLite needs no extra lock: `tx_write` starts with BEGIN IMMEDIATE.
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
         provide { sql.InTx(tx.id()) } {
-            if sql.Db.dialect() is .Postgres {
-                let _ = sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock($LOCK_KEY) AS locked) s".scalar<i64>()?
-            }
+            lock_migrations()?
             sql.migrate(migrations)?
         }
     })?
+}
+
+/// A row of `schema_migrations`.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Applied { pub version: i64, pub name: str, pub checksum: str }
+
+/// Recorded migrations by version. Empty when the table does not exist, which is not an error.
+pub fn applied() -> Vec<Applied> needs { sql.Db } fails { sql.Error } {
+    let exists = if sql.Db.dialect() is .Sqlite {
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'"
+    } else { "SELECT count(*) FROM pg_class WHERE oid = to_regclass('schema_migrations')" }
+    if sql.scalar<i64>(exists, [])? == 0 { return [] }
+    sql.query_as<Applied>("SELECT version, name, checksum FROM schema_migrations ORDER BY version", [])?
+}
+
+/// The database does not match the migrations in this program.
+@derive(Eq)
+pub struct NotCurrent { pub pending: Vec<str>, pub modified: Vec<str> }
+
+impl std.Show for NotCurrent {
+    fn show(x: Self, mut s: str) {
+        if !x.modified.is_empty() { s.push("Applied migrations were edited: ${std.text.join(x.modified, ", ")}. Restore them. ") }
+        if !x.pending.is_empty() { s.push("Pending migrations: ${std.text.join(x.pending, ", ")}. Review them with `db plan` and run `db migrate`.") }
+    }
+}
+
+/// Fail unless every migration is applied and unchanged. It only reads, so a server can call it at
+/// startup. Versions unknown to this program are fine: an older replica may still be running.
+pub fn ensure_current(migrations: [sql.Migration]) needs { sql.Db } fails { NotCurrent, sql.Error } {
+    let done = applied()?
+    let out = NotCurrent { pending: [], modified: [] }
+    for m in migrations {
+        let label = "${m.version} ${m.name}"
+        match done.find_index({ a => a.version == m.version }) {
+            .None => out.pending.push(label),
+            .Some(i) => if done[i].checksum != sql.Migration.checksum(m.up) { out.modified.push(label) },
+        }
+    }
+    if !out.pending.is_empty() || !out.modified.is_empty() { fail out }
 }

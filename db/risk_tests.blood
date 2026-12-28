@@ -1,0 +1,193 @@
+namespace moskito.db
+
+fn column(name: str, ty: str, nullable: bool) -> Column { Column { name: name.clone(), ty: ty.clone(), nullable, default: .None, generated: "" } }
+
+fn table(name: str, move columns: Vec<Column>) -> Table {
+    Table { name: name.clone(), columns, primary_key: ["id"], unique: [], indexes: [], foreign_keys: [] }
+}
+
+/// `posts` holds rows, `drafts` does not.
+fn a_judge(dialect: sql.Dialect) -> Judge {
+    let live = Schema { tables: [
+        table("drafts", [column("id", "bigint", false), column("body", "text", true)]),
+        table("posts", [
+            column("id", "integer", false), column("title", "varchar(50)", false), column("body", "text", true),
+            column("price", "numeric(10,2)", true), column("slug", "text", true),
+        ]),
+    ] }
+    Judge { dialect, live, populated: ["posts"] }
+}
+
+/// The highest risk of a script and all its reasons.
+fn risk_of(src: str, dialect: sql.Dialect) -> (Risk, str) fails { sql.Error } {
+    let j = a_judge(dialect)
+    let worst = Risk.Safe
+    let why = ""
+    for ts in statements(src, dialect)? {
+        let f = judge(mut j, src, ts)
+        worst = std.num.max(worst, f.risk)
+        for r in f.reasons { why.push("$r; ") }
+    }
+    (worst, why)
+}
+
+fn expect(dialect: sql.Dialect, want: Risk, scripts: [str]) needs { std.test.Asserts } fails { sql.Error } {
+    for s in scripts {
+        let (got, why) = risk_of(s, dialect)?
+        std.test.assert_eq(s, "$got", "$want")
+        // A reader must learn why.
+        assert want is .Safe || why != ""
+    }
+}
+
+test "destructive statements are flagged on both engines" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        expect(d, .Destructive, [
+            "DROP TABLE posts",
+            "drop /* gone */ table if exists \"posts\"",
+            "CREATE TABLE x(id INTEGER); DROP TABLE x; DROP TABLE posts",
+            "ALTER TABLE posts DROP COLUMN body",
+            "ALTER TABLE posts DROP body",
+            "ALTER TABLE posts RENAME COLUMN body TO content",
+            "ALTER TABLE posts RENAME TO articles",
+            "ALTER TABLE posts ADD COLUMN author TEXT NOT NULL",
+            "ALTER TABLE posts ADD COLUMN author TEXT NOT NULL DEFAULT NULL",
+            "DELETE FROM posts",
+            "DELETE FROM posts WHERE 1 = 1",
+            "UPDATE posts SET body = ''",
+            "UPDATE posts SET body = '' WHERE true",
+            "UPDATE posts SET slug = lower(title) WHERE slug IS NULL OR 1 = 1",
+            "UPDATE posts SET slug = 'x', body = 'y' WHERE slug IS NULL",
+            "INSERT INTO posts(id, title) VALUES(1, 'a') ON CONFLICT(id) DO UPDATE SET title = 'a'",
+            // The new table only takes the old name after the old one is gone.
+            "CREATE TABLE posts2(id INTEGER); INSERT INTO posts2(id) SELECT id FROM posts; DROP TABLE posts; ALTER TABLE posts2 RENAME TO posts",
+            // A renamed table or column is still the old data.
+            "ALTER TABLE posts RENAME COLUMN body TO content; UPDATE posts SET content = ''",
+        ])?
+    }
+    assert risk_of("ALTER TABLE posts RENAME TO old; DROP TABLE old", .Postgres)?.1.contains("drops old")
+    assert risk_of("ALTER TABLE posts RENAME COLUMN body TO b; UPDATE posts SET b = ''", .Postgres)?.1.contains("overwrites b")
+    expect(.Sqlite, .Destructive, [
+        "INSERT OR REPLACE INTO posts(id, title) VALUES(1, 'a')", "REPLACE INTO posts(id, title) VALUES(1, 'a')",
+        "DROP TABLE [posts]", "DROP TABLE `posts`", "UPDATE POSTS SET BODY = ''",
+    ])?
+    expect(.Postgres, .Destructive, [
+        "TRUNCATE posts",
+        "DROP SCHEMA public CASCADE",
+        "DROP TYPE mood",
+        "DROP VIEW v CASCADE",
+        "ALTER TABLE posts ALTER COLUMN body SET NOT NULL",
+        "ALTER TABLE posts ALTER COLUMN title TYPE varchar(20)",
+        "ALTER TABLE posts ALTER title SET DATA TYPE character varying(20)",
+        "ALTER TABLE posts ALTER COLUMN body TYPE integer USING length(body)",
+        "ALTER TABLE posts ALTER COLUMN id TYPE smallint",
+        "ALTER TABLE posts ALTER COLUMN price TYPE numeric(10,1)",
+        "ALTER TABLE posts ALTER COLUMN price TYPE integer",
+        "ALTER TABLE posts ADD COLUMN a int, DROP COLUMN body",
+        "DROP TABLE drafts, posts",
+        "CREATE TABLE IF NOT EXISTS public.posts(id int); DROP TABLE public.posts",
+    ])?
+}
+
+test "statements that can block or fail are flagged without calling them lossy" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        expect(d, .Caution, [
+            "CREATE INDEX posts_body ON posts(body)",
+            "CREATE UNIQUE INDEX posts_slug ON posts(slug)",
+            "DROP INDEX posts_body",
+            "ALTER TABLE posts ADD COLUMN parent INTEGER REFERENCES posts(id)",
+            "ALTER TABLE posts ADD COLUMN lang TEXT; UPDATE posts SET lang = 'en'",
+            "UPDATE posts SET slug = lower(title) WHERE slug IS NULL",
+        ])?
+    }
+    expect(.Postgres, .Caution, [
+        "ALTER TABLE posts ALTER COLUMN id TYPE bigint",
+        "ALTER TABLE posts ADD COLUMN token uuid DEFAULT gen_random_uuid()",
+        "ALTER TABLE posts ADD COLUMN n bigserial",
+        "ALTER TABLE posts ADD CONSTRAINT short CHECK (length(title) < 40)",
+        "ALTER TABLE posts DROP CONSTRAINT short",
+    ])?
+}
+
+test "what is not understood is never safe" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        expect(d, .Unknown, [
+            "VACUUM", "SELECT 1", "SELECT wipe()", "PRAGMA writable_schema = 1", "FROBNICATE posts", "ALTER TABLE posts FROBNICATE",
+            "INSERT INTO drafts(id) SELECT wipe()",
+            "CREATE TABLE x AS SELECT wipe()",
+            "CREATE TABLE x(id INTEGER DEFAULT (wipe()))",
+            "WITH x AS (DELETE FROM posts RETURNING *) INSERT INTO drafts SELECT * FROM x",
+            "INSERT INTO drafts WITH x AS (DELETE FROM posts RETURNING *) SELECT * FROM x",
+            "CREATE TRIGGER t AFTER INSERT ON posts BEGIN DELETE FROM posts; END",
+        ])?
+    }
+    expect(.Postgres, .Unknown, [
+        "DO $$$$ BEGIN DROP TABLE posts; END $$$$",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'DELETE FROM posts'",
+        "CREATE EXTENSION hstore", "GRANT ALL ON posts TO public", "SET search_path TO other", "CALL wipe()",
+        "CREATE INDEX CONCURRENTLY i ON drafts(body)",
+        "CREATE INDEX i ON drafts(app.f(body))",
+        "ALTER TABLE posts SET SCHEMA archive",
+        "INSERT INTO drafts(body) VALUES (\"lower\"('x'))",
+        "INSERT INTO U&\"p\\006fsts\" VALUES (1)",
+    ])?
+}
+
+test "harmless statements are not flagged" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        expect(d, .Safe, [
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL UNIQUE, post INTEGER REFERENCES posts(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+            "CREATE TABLE tags(id INTEGER); CREATE UNIQUE INDEX tags_id ON tags(id)",
+            "CREATE INDEX drafts_body ON drafts(body)",
+            "ALTER TABLE posts ADD COLUMN lang TEXT",
+            "ALTER TABLE posts ADD COLUMN lang TEXT NOT NULL DEFAULT 'en'",
+            "ALTER TABLE posts ADD COLUMN made TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+            "ALTER TABLE drafts ADD COLUMN lang TEXT NOT NULL",
+            "INSERT INTO posts(id, title) VALUES(1, 'DROP TABLE posts; DELETE FROM posts')",
+            "INSERT INTO posts(id, title) VALUES(1, 'a') ON CONFLICT(id) DO NOTHING",
+            "-- DROP TABLE posts\nCREATE TABLE x(id INTEGER) /* TRUNCATE posts */",
+            "CREATE VIEW titles AS SELECT upper(title) AS title FROM posts",
+            "CREATE TABLE x(id INTEGER); INSERT INTO x(id) VALUES(1); UPDATE x SET id = 2; DELETE FROM x; DROP TABLE x",
+            "CREATE TABLE \"drop\"(\"delete\" INTEGER)",
+        ])?
+    }
+    expect(.Postgres, .Safe, [
+        "ALTER TABLE posts ALTER COLUMN title TYPE varchar(80)",
+        "ALTER TABLE posts ALTER COLUMN title TYPE text",
+        "ALTER TABLE posts ALTER COLUMN price TYPE numeric(12,2)",
+        "ALTER TABLE posts ALTER COLUMN title DROP NOT NULL, ALTER COLUMN body SET DEFAULT ''",
+        "ALTER TABLE drafts ALTER COLUMN body SET NOT NULL",
+        "CREATE TYPE mood AS ENUM ('good', 'bad')",
+        "COMMENT ON TABLE posts IS 'x'",
+    ])?
+}
+
+test "types have one spelling" {
+    for (a, b) in [("INT4", "integer"), ("character varying(50)", "varchar(50)"), ("timestamp(3) with time zone", "timestamptz(3)"), ("int8[]", "bigint[]"), ("DECIMAL( 10 , 2 )", "numeric(10,2)")] {
+        std.test.assert_eq(a, normal_type(a, .Postgres), b)
+    }
+}
+
+test "a column swap is reported as ambiguous and never as a rename" {
+    let a = Schema { tables: [table("t", [column("id", "integer", false), column("body", "text", true)])] }
+    let b = Schema { tables: [table("t", [column("id", "integer", false), column("content", "text", true)])] }
+    let c = diff(a, b)
+    assert ["${x.action} ${x.name}${x.before}" for x in c] == ["Action.Drop bodytext", "Action.Add content", "Action.PossibleRename body"]
+    let renamed = diff(a, Schema { tables: [Table { name: "u", ..a.tables[0].clone() }] })
+    assert [x.action for x in renamed] == [Action.Drop, .Add, .PossibleRename]
+    assert diff(a, a).is_empty() && diff(Schema { tables: [] }, a).len() == 1
+    let other = Schema { tables: [table("t", [column("id", "bigint", false), column("extra", "integer", true)])] }
+    assert [x.text() for x in diff(a, other)] == ["drop column t.body: text", "add column t.extra: integer", "change column t.id: integer not null -> bigint not null"]
+}
+
+test "a dangerous statement that is only partly understood says so" {
+    // These must not run in a preview: they reach past a temporary schema.
+    for sql in ["DROP SCHEMA public CASCADE", "DROP OWNED BY app", "DELETE FROM posts WHERE wipe()", "UPDATE pg_class SET relname = 'x'", "DELETE FROM PG_CATALOG.pg_class", "UPDATE posts SET body = (WITH x AS (DELETE FROM drafts RETURNING id) SELECT 1)"] {
+        let j = a_judge(.Postgres)
+        let f = judge(mut j, sql, statements(sql, .Postgres)?[0])
+        std.test.assert_eq(sql, "${f.risk} ${f.complete}", "${Risk.Destructive} false")
+    }
+    let j = a_judge(.Postgres)
+    let f = judge(mut j, "DROP TABLE posts", statements("DROP TABLE posts", .Postgres)?[0])
+    assert f.risk is .Destructive && f.complete
+}

@@ -1,0 +1,68 @@
+/// Isolated databases and predictable values for tests.
+namespace moskito.db
+
+/// The database under a `TestDb` is not one that a test may change.
+@derive(Copy, Eq, Show)
+pub enum NotATest { Name, NotEmpty }
+
+/// An empty, migrated database for one test. It lives in a transaction that is always rolled back,
+/// so tests can share a database, run at the same time and crash without leaving anything behind.
+///
+///     provide { sql.pg.Pooled(pool) } { provide { moskito.db.TestDb(migrations) } { ... } }
+///
+/// PostgreSQL gets its own schema and refuses a database whose name does not end in `_test`. The
+/// server is asked for the name. SQLite refuses a database that has tables; use `sql.sqlite.Memory`.
+/// Transactions in the code under test become savepoints of one connection, so tests of several
+/// connections, `exec_script` and changing timestamps need a real database.
+pub layer TestDb(migrations: [sql.Migration]): sql.Db needs { sql.Db } fails { NotATest, sql.Error } {
+    let tx: u64 = open_test(migrations)?
+    defer close_test(tx)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(scope is .Auto) || sql.Db.dialect() is .Sqlite { return sql.Db.run(.In(tx), kind, s, params, stmt_id)? }
+        // A failed statement of its own must not break the ones after it, as it would inside a PostgreSQL transaction.
+        let id = std.sync.next_unique_id()
+        sql.Db.run_savepoint(tx, .Save, id)?
+        let out = try sql.Db.run(.In(tx), kind, s, params, stmt_id)
+        if out.is_err() { sql.Db.run_savepoint(tx, .Rollback, id)? }
+        sql.Db.run_savepoint(tx, .Release, id)?
+        out?
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let id = std.sync.next_unique_id()
+        sql.Db.run_savepoint(tx, .Save, id)?
+        id
+    }
+    fn commit(id: u64) fails { sql.Error } { sql.Db.run_savepoint(tx, .Release, id)? }
+    fn rollback(id: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx, .Rollback, id)?
+        sql.Db.run_savepoint(tx, .Release, id)?
+    }
+}
+
+priv fn open_test(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { NotATest, sql.Error } {
+    let lite = sql.Db.dialect() is .Sqlite
+    if lite {
+        if sql.scalar<i64>("SELECT count(*) FROM sqlite_schema", [])? != 0 { fail NotATest.NotEmpty }
+    } else if !sql.scalar<str>("SELECT current_database()::text", [])?.ends_with("_test") { fail NotATest.Name }
+    let tx = sql.Db.begin(.Immediate)?
+    errdefer close_test(tx)
+    provide { sql.InTx(tx) } {
+        if !lite { enter_schema("moskito_test")? }
+        let _ = sql.migrate(migrations)?
+    }
+    tx
+}
+
+priv fn close_test(tx: u64) needs { sql.Db } { let _ = (try sql.Db.rollback(tx)).ok() }
+
+/// Values for factories: different within a test and the same in every run.
+///
+///     fn post(mut s: moskito.db.Sequence) -> Post.Draft { .{ title: s.text("title"), body: "x" } }
+@derive(Copy, Eq, Show)
+pub struct Sequence { pub last: i64 = 0 }
+
+pub fn Sequence.next(mut s: Sequence) -> i64 { s.last += 1; s.last }
+pub fn Sequence.text(mut s: Sequence, prefix: str) -> str { "$prefix-${s.next()}" }

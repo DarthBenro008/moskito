@@ -1,0 +1,324 @@
+/// Show what pending migrations would do, and apply them only as reviewed.
+namespace moskito.db
+
+/// Runs migrations on an empty database that is thrown away.
+pub service Scratch {
+    /// The schema after `migrations[..i]`, for each `i` from `from` to the end. Stops at the first
+    /// problem, which is then not empty. `failed` tells a migration that broke from one that was not tried.
+    fn replay(migrations: [sql.Migration], from: u64) -> Replay fails { sql.Error }
+}
+
+pub struct Replay { pub schemas: Vec<Schema>, pub problem: str, pub failed: bool }
+
+/// Scratch space in the `sql.Db` below this layer. Everything is rolled back.
+///
+/// On PostgreSQL that is the target database: the migrations run in a temporary schema, inside a
+/// transaction, and lock nothing that exists. It needs the CREATE privilege on the database.
+/// On SQLite it must be an empty database of its own, in memory or in a temporary file:
+///
+///     provide { sql.sqlite.Memory } { provide { moskito.db.ScratchDb } {
+///         provide { sql.sqlite.Open("app.db", .{}) } { moskito.db.command(args, migrations)? }
+///     } }
+pub layer ScratchDb: Scratch needs { sql.Db } {
+    fn replay(migrations: [sql.Migration], from: u64) -> Replay fails { sql.Error } { replay_here(migrations, from)? }
+}
+
+priv fn replay_here(migrations: [sql.Migration], from: u64) -> Replay needs { sql.Db } fails { sql.Error } {
+    let out = Replay { schemas: [], problem: "", failed: false }
+    let dialect = sql.Db.dialect()
+    if dialect is .Sqlite && sql.scalar<i64>("SELECT count(*) FROM sqlite_schema", [])? != 0 {
+        out.problem = "the scratch database is not empty"
+        return out
+    }
+    let tx = sql.Db.begin(.Immediate)?
+    defer { let _ = (try sql.Db.rollback(tx)).ok() }
+    provide { sql.InTx(tx) } {
+        let schemas: Vec<Named> = []
+        if !(dialect is .Sqlite) {
+            schemas = sql.query_as<Named>("SELECT nspname::text AS name FROM pg_namespace WHERE nspname <> 'pg_catalog'", [])?
+            if (try enter_schema("moskito_scratch")).is_err() {
+                out.problem = "this user may not create a temporary schema. Grant CREATE on the database"
+                return out
+            }
+            let _ = sql.exec("SET LOCAL lock_timeout = '2s'", [])?
+        }
+        if from == 0 { out.schemas.push(read_schema()?) }
+        for i in 0..migrations.len() {
+            let why = if dialect is .Sqlite { "" } else { escapes(migrations[i], schemas) }
+            if why != "" {
+                out.problem = "migration ${migrations[i].version} ${migrations[i].name} cannot run in a temporary schema: $why"
+                break
+            }
+            if (try sql.migrate(migrations[i..i+1])) is .Err(e) {
+                out.problem = "migration ${migrations[i].version} ${migrations[i].name} fails on an empty database: $e"
+                out.failed = true
+                break
+            }
+            if i + 1 >= from { out.schemas.push(read_schema()?) }
+        }
+    }
+    out
+}
+
+/// Create a schema that no other session uses and make it the only one that plain names can reach.
+/// The caller rolls back.
+priv fn enter_schema(prefix: str) needs { sql.Db } fails { sql.Error } {
+    let name = "${prefix}_${sql.scalar<i64>("SELECT pg_backend_pid()::bigint", [])?}"
+    let _ = sql.exec("CREATE SCHEMA $name", [])?
+    let _ = sql.exec("SET LOCAL search_path TO $name", [])?
+}
+
+/// Why a PostgreSQL migration could reach past the temporary schema, or "". It must name another
+/// schema or do something that was not understood, such as a DO block.
+priv fn escapes(m: sql.Migration, schemas: [Named]) -> str {
+    let j = Judge { dialect: .Postgres, live: Schema { tables: [] }, populated: [] }
+    for ts in statements(m.up, .Postgres) ?? return "it cannot be read" {
+        let f = judge(mut j, m.up, ts)
+        if !f.complete { return std.text.join(f.reasons, ", ") }
+        for i in 0..ts.len() {
+            for s in schemas {
+                if tok(ts, i + 1).text == "." && name_of(ts[i], .Postgres) == s.name || ts[i].kind is .Text && std.text.lower(ts[i].text).contains("${s.name}.") { return "names the schema ${s.name}" }
+            }
+        }
+    }
+    ""
+}
+
+@derive(sql.Row) priv struct Named { name: str }
+@derive(sql.Row) priv struct Lite.File { file: str }
+
+/// Path of the SQLite file, or "" in memory.
+priv fn sqlite_file() -> str needs { sql.Db } fails { sql.Error } { sql.query_one<Lite.File>("PRAGMA database_list", [])?.file }
+
+/// Everything a plan depends on besides the migrations. Read twice, so that a change between the
+/// plan and the lock is noticed.
+@derive(Eq)
+priv struct State { target: str, server: str, applied: Vec<Applied>, live: Schema, populated: Vec<str> }
+
+@derive(sql.Row) priv struct Pg.Target { target: str, server: str }
+
+priv fn read_state() -> State needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> State {
+        provide { sql.InTx(tx.id()) } {
+            let s = State { target: "", server: "", applied: applied()?, live: read_schema()?, populated: [] }
+            if sql.Db.dialect() is .Sqlite {
+                let file = sqlite_file()?
+                s.target = if file == "" { "in-memory database" } else { file }
+                for t in s.live.tables {
+                    if sql.scalar<i64>("SELECT EXISTS(SELECT 1 FROM ${quote(t.name)})", [])? == 1 { s.populated.push(t.name.clone()) }
+                }
+            } else {
+                // The server names itself, so no URL and no password is involved.
+                let t = sql.query_one<Pg.Target>("SELECT current_database() || coalesce(' at ' || host(inet_server_addr()) || ':' || inet_server_port(), ' on a local socket') AS target, (SELECT system_identifier::text FROM pg_control_system()) AS server", [])?
+                s.target = t.target.clone()
+                s.server = t.server.clone()
+                // The size counts deleted rows too, but unlike a query it is not fooled by row security.
+                s.populated = [r.name.clone() for r in sql.query_as<Named>("SELECT relname::text AS name FROM pg_class WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema()) AND (relkind = 'p' OR relkind = 'r' AND pg_relation_size(oid) > 0) ORDER BY 1", [])?]
+            }
+            s
+        }
+    })?
+}
+
+/// How the database differs from what the applied migrations should have produced.
+@derive(Eq, Show, std.Json)
+pub struct Drift {
+    /// Applied migrations whose SQL was edited afterwards.
+    pub modified: Vec<i64>,
+    /// Applied, but not part of this program.
+    pub missing: Vec<i64>,
+    /// Pending, although a higher version is already applied.
+    pub out_of_order: Vec<i64>,
+    /// What was changed by hand, as steps from the expected schema to the live one.
+    pub schema: Vec<Change>,
+    /// Why `schema` could not be checked, or "".
+    pub unverified: str,
+}
+
+pub fn Drift.is_clean(d: Drift) -> bool {
+    d.modified.is_empty() && d.missing.is_empty() && d.out_of_order.is_empty() && d.schema.is_empty() && d.unverified == ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Pending { pub version: i64, pub name: str, pub statements: Vec<Finding>, pub changes: Vec<Change> }
+
+@derive(Eq, Show, std.Json)
+pub struct Plan {
+    /// Database and address as the server reports them, or the SQLite file.
+    pub target: str,
+    /// Identifies the PostgreSQL server, so two servers behind one address are told apart.
+    pub server: str,
+    pub dialect: str,
+    pub applied: Vec<Applied>,
+    pub pending: Vec<Pending>,
+    pub drift: Drift,
+    pub risk: Risk,
+    /// Reasons for `risk` that belong to no single statement.
+    pub reasons: Vec<str>,
+    /// Why the migrations cannot run at all, or "".
+    pub blocked: str,
+    /// Hash of everything above.
+    pub approval: str,
+}
+
+pub fn Plan.needs_approval(p: Plan) -> bool { p.risk >= Risk.Unknown }
+
+/// What `apply` would do now. Existing tables are only read. See `ScratchDb` for where the SQL runs.
+pub fn plan(migrations: [sql.Migration]) -> Plan needs { sql.Db, Scratch } fails { sql.Error } {
+    make_plan(read_state()?, migrations)?
+}
+
+/// Differences between the live database and the applied migrations.
+pub fn drift(migrations: [sql.Migration]) -> Drift needs { sql.Db, Scratch } fails { sql.Error } {
+    plan(migrations)?.drift
+}
+
+priv fn make_plan(s: State, migrations: [sql.Migration]) -> Plan needs { sql.Db, Scratch } fails { sql.Error } {
+    let dialect = sql.Db.dialect()
+    let p = Plan {
+        target: s.target.clone(), server: s.server.clone(), dialect: std.text.lower("$dialect").replace("dialect.", ""), applied: s.applied.clone(),
+        pending: [], drift: Drift { modified: [], missing: [], out_of_order: [], schema: [], unverified: "" },
+        risk: .Safe, reasons: [], blocked: "", approval: "",
+    }
+    let newest = if s.applied.is_empty() { 0 } else { s.applied[s.applied.len()-1].version }
+    let order: Vec<sql.Migration> = []
+    let todo: Vec<sql.Migration> = []
+    let last = 0
+    for m in migrations {
+        if m.version <= last || m.name.trim() == "" { p.blocked = "migration versions must be positive and ascending, and every migration needs a name (see version ${m.version})" }
+        last = m.version
+        match s.applied.find_index({ a => a.version == m.version }) {
+            .Some(i) => {
+                if s.applied[i].checksum != sql.Migration.checksum(m.up) { p.drift.modified.push(m.version) }
+                order.push(m.clone())
+            },
+            .None => {
+                if m.version < newest { p.drift.out_of_order.push(m.version) }
+                todo.push(m.clone())
+            },
+        }
+    }
+    p.drift.missing = [a.version for a in s.applied if migrations.find_index({ m => m.version == a.version }).is_none()]
+    if p.blocked != "" {} else if !p.drift.modified.is_empty() { p.blocked = "applied migrations were edited. Restore their SQL and put the change in a new migration" }
+    else if !p.drift.out_of_order.is_empty() { p.blocked = "a pending migration is older than an applied one. Give it a higher version" }
+
+    let base = order.len()
+    if p.blocked == "" { for m in todo { order.push(m.clone()) } }
+    let r = Scratch.replay(order, base)?
+    if r.schemas.is_empty() { p.drift.unverified = r.problem.clone() } else { p.drift.schema = diff(r.schemas[0], s.live) }
+
+    let j = Judge { dialect, live: s.live.clone(), populated: s.populated.clone() }
+    for i in 0..todo.len() {
+        let m = todo[i]
+        let next = Pending { version: m.version, name: m.name.clone(), statements: [], changes: [] }
+        let parsed = try statements(m.up, dialect)
+        match parsed {
+            .Err(e) => { p.blocked = "migration ${m.version} ${m.name} cannot be read: $e" },
+            .Ok(all) => for ts in all {
+                let f = judge(mut j, m.up, ts)
+                p.risk = std.num.max(p.risk, f.risk)
+                next.statements.push(f)
+            },
+        }
+        if i + 1 < r.schemas.len() { next.changes = diff(r.schemas[i], r.schemas[i+1]) }
+        p.pending.push(next)
+    }
+    if todo.is_empty() { p.reasons = [] } else {
+        if !r.schemas.is_empty() && r.failed && p.blocked == "" { p.blocked = r.problem.clone() }
+        else if r.problem != "" { p.doubt("the result could not be tried out: ${r.problem}") }
+        if !p.drift.schema.is_empty() { p.doubt("the live schema differs from what the applied migrations produce, so the result is uncertain") }
+        if !p.drift.missing.is_empty() { p.doubt("the database has migrations that this program does not know") }
+        // A second opinion that does not depend on reading the SQL.
+        if p.risk < Risk.Destructive && p.pending.find_index({ x => loses(x.changes, s.live) }).is_some() {
+            p.risk = .Destructive
+            p.reasons.push("the resulting schema loses a table or column, although no statement was recognised as doing so")
+        }
+    }
+    p.approval = std.enc.hex_32(std.crypto.sha256(std.json.encode(p)))[..16].clone()
+    p
+}
+
+priv fn Plan.doubt(mut p: Plan, move why: str) {
+    p.risk = std.num.max(p.risk, Risk.Unknown)
+    p.reasons.push(move why)
+}
+
+/// Do the changes remove something that existed in `before`?
+priv fn loses(changes: [Change], before: Schema) -> bool {
+    for c in changes {
+        if before.table(c.table) is .Some(t) {
+            if c.action is .Drop && (c.object is .Table || c.object is .Column && t.column(c.name).is_some()) { return true }
+        }
+    }
+    false
+}
+
+/// `apply` did nothing. `code` is "blocked", "approval_required", "approval_mismatch" or "changed".
+@derive(Eq, Show)
+pub struct Refused { pub code: str, pub message: str, pub plan: Plan }
+
+/// A migration failed. Nothing from this run was kept, unless the connection broke.
+@derive(Eq, Show, std.Json)
+pub struct Failed {
+    /// The migration that failed, or 0 when the final commit or the lock did.
+    pub version: i64,
+    pub error: str,
+    /// Newest migration that is still applied, or 0.
+    pub last_completed: i64,
+    pub rolled_back: Vec<i64>,
+    pub next: str,
+}
+
+/// Apply the pending migrations and return their versions. `approval` is `Plan.approval` of a plan
+/// that a human reviewed, or "". It is needed when a statement is destructive or unknown, and it
+/// stops matching as soon as the target, the SQL, the live schema or the plan's risks change.
+///
+/// All of them share one transaction and the lock of `migrate`. If another process applied them
+/// first, the result is empty.
+pub fn apply(migrations: [sql.Migration], approval: str) -> Vec<i64> needs { sql.Db, Scratch } fails { Refused, Failed, sql.Error } {
+    let state = read_state()?
+    let p = make_plan(state, migrations)?
+    if p.pending.is_empty() && p.drift.modified.is_empty() { return [] }
+    if p.blocked != "" { fail Refused { code: "blocked", message: p.blocked.clone(), plan: p } }
+    if approval != "" && approval != p.approval {
+        fail Refused { code: "approval_mismatch", message: "The approval is for another plan. Review this one: its approval is ${p.approval}.", plan: p }
+    }
+    if approval == "" && p.needs_approval() {
+        fail Refused { code: "approval_required", message: "The plan contains ${if p.risk is .Unknown { "changes that could not be analysed" } else { "destructive changes" }}. Review it, then approve it with ${p.approval}.", plan: p }
+    }
+    let versions = [x.version for x in p.pending]
+    let at = 0
+    let tried: Vec<i64> = []
+    let outcome = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                lock_migrations()?
+                let same = read_state()? == state
+                if same {
+                    for i in 0..migrations.len() {
+                        if !versions.contains(migrations[i].version) { continue }
+                        at = migrations[i].version
+                        tried.push(at)
+                        let _ = sql.migrate(migrations[i..i+1])?
+                    }
+                    at = 0
+                }
+                same
+            }
+        })?
+    } catch { e => fail failure(p, at, move tried, e) }
+    if outcome { return versions }
+    // Someone else changed the database while this process waited for the lock.
+    let now = make_plan(read_state()?, migrations)?
+    if now.pending.is_empty() && now.drift.modified.is_empty() { return [] }
+    fail Refused { code: "changed", message: "The database changed after the plan was made. Nothing was applied. Review the new plan.", plan: now }
+}
+
+priv fn failure(p: Plan, version: i64, move tried: Vec<i64>, e: sql.Error) -> Failed {
+    let next = match e {
+        .Connection => "The connection broke, so the outcome is not known. Run `db plan` to see what is applied.",
+        .Busy | .Timeout => "Another migration or a long transaction holds a lock. Nothing changed. Try again when it is done.",
+        _ => "Nothing changed. Fix the migration, which is safe to edit because it was never applied, and run `db plan`.",
+    }
+    Failed { version, error: "$e", last_completed: if p.applied.is_empty() { 0 } else { p.applied[p.applied.len()-1].version }, rolled_back: tried, next: next.clone() }
+}

@@ -1,0 +1,417 @@
+/// Judge one migration statement at a time.
+///
+/// This is an allow list. A statement is `Safe` only when all of it was recognised, so a new or
+/// unusual statement ends up `Unknown` and needs a human.
+namespace moskito.db
+
+/// Ordered from harmless to harmful. `Unknown` and `Destructive` need approval.
+@derive(Copy, Eq, Ord, Show, std.Json) @std.Json(rename_all: "snake_case")
+pub enum Risk {
+    Safe,
+    /// No data is lost, but it can block other work or fail on existing rows.
+    Caution,
+    Unknown,
+    /// Existing data, or a name that running code uses, can be lost.
+    Destructive,
+}
+
+/// `complete` is false when part of the statement was not understood, whatever its risk.
+@derive(Eq, Show, std.Json)
+pub struct Finding { pub sql: str, pub risk: Risk, pub complete: bool, pub reasons: Vec<str> }
+
+@derive(Copy, Eq) priv enum Kind { Word, Quoted, Text, Number, Punct }
+priv struct Tok { kind: Kind, text: str, at: u64, end: u64 }
+
+fn Tok.is(t: Tok, word: str) -> bool { (t.kind is .Word | .Punct) && std.text.eq_ignore_ascii_case(t.text, word) }
+priv fn Tok.is_name(t: Tok) -> bool { t.kind is .Word | .Quoted }
+
+/// Token `i`, or an empty one past the end, so lookahead needs no bounds checks.
+priv fn tok(ts: [Tok], i: u64) -> Tok { if i < ts.len() { ts[i].clone() } else { Tok { kind: .Punct, text: "", at: 0, end: 0 } } }
+
+/// Do the tokens from `i` spell `words`?
+priv fn spells(ts: [Tok], i: u64, words: str) -> bool {
+    let k = i
+    for w in words.split(" ") { if k >= ts.len() || !ts[k].is(w) { return false }; k += 1 }
+    true
+}
+
+priv fn in_words(list: str, t: Tok) -> bool { t.kind is .Word && " $list ".contains(" ${std.text.upper(t.text)} ") }
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 }
+
+priv fn lex(src: str, dialect: sql.Dialect) -> Vec<Tok> fails { sql.Error } {
+    let out: Vec<Tok> = []
+    let bs: [u8] = src
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        let end = sql.internal.skip_sql_span(src, i, dialect)?
+        if end > i {
+            if b == '"' || b == '`' || b == '[' {
+                let q = if b == '`' { "`" } else { "\"" }
+                out.push(Tok { kind: .Quoted, text: src[i+1..end-1].clone().replace("$q$q", q), at: i, end })
+            } else if b == '\'' || b == '$' { out.push(Tok { kind: .Text, text: src[i..end].clone(), at: i, end }) }
+            i = end
+        } else if is_word_byte(b) {
+            let k = i
+            while k < bs.len() && is_word_byte(bs[k]) { k += 1 }
+            out.push(Tok { kind: if std.text.is_ascii_digit(b) { .Number } else { .Word }, text: src[i..k].clone(), at: i, end: k })
+            i = k
+        } else {
+            if b > ' ' { out.push(Tok { kind: .Punct, text: src[i..i+1].clone(), at: i, end: i + 1 }) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Statements of a script. A SQLite trigger ends at the `END` after its last inner statement.
+/// Triggers are `Unknown`, so a mistake here cannot hide a statement.
+priv fn statements(src: str, dialect: sql.Dialect) -> Vec<Vec<Tok>> fails { sql.Error } {
+    let out: Vec<Vec<Tok>> = []
+    let cur: Vec<Tok> = []
+    for t in lex(src, dialect)? {
+        if t.is(";") {
+            let trigger = dialect is .Sqlite && tok(cur, 0).is("CREATE") && (tok(cur, 1).is("TRIGGER") || tok(cur, 2).is("TRIGGER"))
+            let n = cur.len()
+            if !trigger || (n > 1 && cur[n-1].is("END") && cur[n-2].is(";")) {
+                if n > 0 { out.push(std.mem.take(mut cur)) }
+                continue
+            }
+        }
+        cur.push(t.clone())
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// The WHERE of a CREATE INDEX statement as written.
+priv fn after_where(src: str) -> str {
+    let ts = lex(src, .Sqlite) ?? []
+    for t in ts { if t.is("WHERE") { return src[t.end..].trim() } }
+    ""
+}
+
+/// Unquoted names fold to lower case. SQLite ignores case even for quoted ones.
+priv fn name_of(t: Tok, dialect: sql.Dialect) -> str {
+    if t.kind is .Quoted && !(dialect is .Sqlite) { t.text.clone() } else { std.text.lower(t.text) }
+}
+
+const CLAUSES: str = "NOT NULL DEFAULT PRIMARY UNIQUE CHECK REFERENCES CONSTRAINT COLLATE GENERATED USING AS ON DEFERRABLE INITIALLY"
+
+/// The type that starts at token `i` in one spelling per type, and the index after it.
+priv fn type_at(ts: [Tok], i: u64, dialect: sql.Dialect) -> (str, u64) {
+    let base = ""
+    let args = ""
+    let k = i
+    while k < ts.len() && !in_words(CLAUSES, ts[k]) && !ts[k].is(",") && !ts[k].is(")") {
+        if ts[k].is("(") {
+            while k < ts.len() && !ts[k].is(")") { args.push(ts[k].text); k += 1 }
+            args.push(")")
+        } else {
+            if base != "" && ts[k].is_name() && !base.ends_with(".") { base.push(" ") }
+            base.push(name_of(ts[k], dialect))
+        }
+        k += 1
+    }
+    let array = if base.ends_with("[]") { base = base.replace("[]", ""); "[]" } else { "" }
+    let name = match base {
+        "int" | "int4" => "integer", "int8" => "bigint", "int2" => "smallint", "bool" => "boolean",
+        "float8" => "double precision", "float4" => "real", "decimal" => "numeric",
+        "character varying" => "varchar", "character" | "bpchar" => "char",
+        "timestamp with time zone" => "timestamptz", "timestamp without time zone" => "timestamp",
+        "time with time zone" => "timetz", "time without time zone" => "time",
+        _ => base.clone(),
+    }
+    ("$name$args$array", k)
+}
+
+priv fn normal_type(text: str, dialect: sql.Dialect) -> str {
+    type_at(lex(text, dialect) ?? [], 0, dialect).0
+}
+
+priv fn int_rank(t: str) -> u64 { match t { "smallint" => 1, "integer" => 2, "bigint" => 3, _ => 0 } }
+
+/// Precision and scale of `name(p,s)`. No limit counts as the largest one.
+priv fn bounds(t: str, name: str) -> Option<(u64, u64)> {
+    if t == name { return .Some((std.u64.MAX, 0)) }
+    if !t.starts_with("$name(") || !t.ends_with(")") { return .None }
+    let parts = t[name.len() + 1..t.len() - 1].clone().split(",")
+    let scale = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? return .None } else { 0 }
+    .Some((std.num.parse_u64(parts[0]) ?? return .None, scale))
+}
+
+priv fn is_wider(from: str, to: str, name: str) -> bool {
+    match (bounds(from, name), bounds(to, name)) {
+        (.Some(a), .Some(b)) => b.0 >= a.0 && (to == name || from != name && b.1 == a.1),
+        _ => false,
+    }
+}
+
+/// Can every value of `from` be stored in `to` unchanged? `Safe` needs no table rewrite.
+priv fn conversion(from: str, to: str) -> Risk {
+    if from == to || is_wider(from, to, "varchar") || is_wider(from, to, "numeric") { return .Safe }
+    if to == "text" && bounds(from, "varchar").is_some() || from == "text" && to == "varchar" { return .Safe }
+    if int_rank(from) > 0 && int_rank(to) > int_rank(from) || from == "real" && to == "double precision" { return .Caution }
+    .Destructive
+}
+
+/// Words that may stand before "(" without calling anything: syntax and types.
+const SYNTAX: str = "IN VALUES SELECT FROM WHERE AND OR NOT AS ON USING KEY UNIQUE CHECK EXISTS ANY ALL SOME THEN ELSE WHEN CASE OVER BY LIKE SET DEFAULT ROW ARRAY INCLUDE WITH JOIN CONFLICT LIMIT OFFSET UNION EXCEPT INTERSECT FILTER BETWEEN IS RETURNING HAVING DISTINCT VARCHAR CHAR CHARACTER VARYING NUMERIC DECIMAL BIT TIMESTAMP TIMESTAMPTZ TIME TIMETZ INTERVAL FLOAT BTREE HASH GIN GIST BRIN SPGIST IDENTITY ENUM"
+/// Built-in functions that only compute a value. `VOLATILE` ones differ per row, so a default needs a rewrite.
+const PURE: str = "COUNT SUM MIN MAX AVG TOTAL COALESCE NULLIF IFNULL IIF GREATEST LEAST LOWER UPPER LENGTH CHAR_LENGTH TRIM LTRIM RTRIM BTRIM SUBSTR SUBSTRING REPLACE REGEXP_REPLACE SPLIT_PART CONCAT CONCAT_WS LEFT RIGHT LPAD RPAD POSITION STRPOS INSTR INITCAP REVERSE REPEAT ROUND ABS CEIL CEILING FLOOR MOD SIGN POWER SQRT CAST EXTRACT DATE DATETIME STRFTIME JULIANDAY UNIXEPOCH DATE_TRUNC DATE_PART TO_CHAR TO_DATE TO_TIMESTAMP TO_TSVECTOR MAKE_INTERVAL NOW MD5 HEX ENCODE DECODE JSON JSON_OBJECT JSON_ARRAY JSON_EXTRACT JSON_BUILD_OBJECT JSONB_BUILD_OBJECT TO_JSON TO_JSONB STRING_AGG ARRAY_AGG GROUP_CONCAT GENERATE_SERIES ROW_NUMBER RANK DENSE_RANK LAG LEAD FIRST_VALUE LAST_VALUE TYPEOF"
+const VOLATILE: str = "RANDOM RANDOMBLOB GEN_RANDOM_UUID UUID_GENERATE_V4 UUIDV7 CLOCK_TIMESTAMP NEXTVAL"
+/// A nested change, such as `WITH x AS (DELETE ...)`, would hide behind the outer statement.
+const CHANGES: str = "INSERT UPDATE DELETE DROP ALTER TRUNCATE MERGE REPLACE CREATE INTO CALL COPY"
+
+/// The first part of `ts[from..]` that is not known to be free of side effects.
+priv fn not_understood(ts: [Tok], from: u64) -> Option<str> {
+    for i in from..ts.len() {
+        let before = if i > 0 { tok(ts, i - 1) } else { tok(ts, ts.len()) }
+        if ts[i].is_name() && tok(ts, i + 1).is("(") && !before.is("REFERENCES") {
+            let known = in_words(SYNTAX, ts[i]) || in_words(PURE, ts[i]) || in_words(VOLATILE, ts[i])
+            if !known || before.is(".") { return .Some("calls ${ts[i].text}, whose effects are not known") }
+        } else if in_words(CHANGES, ts[i]) && !before.is("ON") && !before.is(".") {
+            return .Some("contains ${std.text.upper(ts[i].text)}, which was not analysed")
+        }
+    }
+    .None
+}
+
+/// Judges statements in order, because a table made by an earlier one holds nothing worth keeping.
+priv struct Judge {
+    dialect: sql.Dialect,
+    live: Schema,
+    /// Live tables that may hold rows.
+    populated: Vec<str>,
+    fresh: Vec<str> = [],
+    /// Tables that received rows, and tables whose columns were renamed, in this plan.
+    written: Vec<str> = [],
+    renamed: Vec<str> = [],
+}
+
+/// Table name at `i` and the index after it. Names in the default schema lose their prefix.
+priv fn Judge.table_at(j: Judge, ts: [Tok], i: u64) -> (str, u64) {
+    let name = name_of(tok(ts, i), j.dialect)
+    if !tok(ts, i + 1).is(".") { return (name, i + 1) }
+    let last = name_of(tok(ts, i + 2), j.dialect)
+    (if name == "main" && j.dialect is .Sqlite { last } else { "$name.$last" }, i + 3)
+}
+
+priv fn Judge.find(j: Judge, name: str) -> Option<view Table> {
+    match j.live.tables.find_index({ t => t.name == name || j.dialect is .Sqlite && std.text.eq_ignore_ascii_case(t.name, name) }) {
+        .Some(i) => j.live.tables.get_view(i), .None => .None,
+    }
+}
+
+/// May the table hold rows when this statement runs? A table that is not known counts as populated.
+priv fn Judge.has_rows(j: Judge, table: str) -> bool {
+    if j.written.contains(table) { return true }
+    if j.fresh.contains(table) { return false }
+    match j.find(table) { .Some(t) => j.populated.contains(t.name), .None => true }
+}
+
+/// Did this plan create the table, so that dropping it loses nothing from before?
+priv fn Judge.is_new(j: Judge, table: str) -> bool { j.fresh.contains(table) }
+
+priv fn judge(mut j: Judge, src: str, ts: [Tok]) -> Finding {
+    let out = Finding { sql: src[ts[0].at..ts[ts.len()-1].end].clone(), risk: .Safe, complete: true, reasons: [] }
+    j.rules(ts, mut out)
+    if has(ts, "U &") { out.add(.Unknown, "uses an escaped name") }
+    if !(j.dialect is .Sqlite) && ts.find_index({ t => t.is_name() && std.text.lower(t.text).starts_with("pg_") }).is_some() { out.add(.Unknown, "uses the PostgreSQL catalog") }
+    out
+}
+
+priv fn Finding.add(mut f: Finding, risk: Risk, move reason: str) {
+    if risk > f.risk { f.risk = risk }
+    if risk is .Unknown { f.complete = false }
+    f.reasons.push(move reason)
+}
+
+priv fn Finding.unclear(mut f: Finding) { f.add(.Unknown, "not a change this tool understands") }
+
+/// Mark `f` unknown when anything from token `i` on is not understood.
+priv fn Finding.check(mut f: Finding, ts: [Tok], i: u64) {
+    if not_understood(ts, i) is .Some(why) { f.add(.Unknown, why.clone()) }
+}
+
+priv fn Judge.rules(mut j: Judge, ts: [Tok], mut f: Finding) {
+    let i = 1u64
+    if ts[0].is("CREATE") {
+        let temporary = tok(ts, i).is("TEMP") || tok(ts, i).is("TEMPORARY") || tok(ts, i).is("UNLOGGED")
+        if temporary { i += 1 }
+        if tok(ts, i).is("TABLE") { return j.create_table(ts, i + 1, mut f) }
+        if temporary { return f.unclear() }
+        if tok(ts, 1).is("INDEX") || spells(ts, 1, "UNIQUE INDEX") { return j.create_index(ts, mut f) }
+        if tok(ts, 1).is("VIEW") || spells(ts, 1, "TYPE") && ts.find_index({ t => t.is("ENUM") }).is_some() || tok(ts, 1).is("SEQUENCE") { return f.check(ts, 2) }
+    }
+    if ts[0].is("DROP") { return j.drop(ts, mut f) }
+    if spells(ts, 0, "ALTER TABLE") { return j.alter(ts, mut f) }
+    if ts[0].is("TRUNCATE") { return f.add(.Destructive, "deletes every row") }
+    if spells(ts, 0, "DELETE FROM") {
+        let (table, next) = j.table_at(ts, 2)
+        if !j.is_new(table) { f.add(.Destructive, if ts.find_index({ t => t.is("WHERE") }).is_some() { "deletes rows of $table" } else { "deletes every row of $table" }) }
+        return f.check(ts, next)
+    }
+    if ts[0].is("UPDATE") { return j.update(ts, mut f) }
+    if ts[0].is("INSERT") || ts[0].is("REPLACE") {
+        let replace = ts[0].is("REPLACE") || spells(ts, 1, "OR REPLACE")
+        if tok(ts, 1).is("OR") { i = 3 }
+        if !tok(ts, i).is("INTO") { return f.unclear() }
+        let (table, next) = j.table_at(ts, i + 1)
+        let upsert = false
+        for k in next..ts.len() {
+            if spells(ts, k, "DO UPDATE SET") { upsert = true; f.check(ts[..k], next); f.check(ts, k + 2); break }
+        }
+        if !upsert { f.check(ts, next) }
+        if (replace || upsert) && !j.is_new(table) { f.add(.Destructive, "overwrites existing rows of $table") }
+        j.written.push(table)
+        return
+    }
+    if spells(ts, 0, "COMMENT ON TABLE") || spells(ts, 0, "COMMENT ON COLUMN") { return }
+    f.unclear()
+}
+
+priv fn Judge.create_table(mut j: Judge, ts: [Tok], at: u64, mut f: Finding) {
+    let optional = spells(ts, at, "IF NOT EXISTS")
+    let (table, next) = j.table_at(ts, if optional { at + 3 } else { at })
+    if !tok(ts, next).is("(") && !tok(ts, next).is("AS") { return f.unclear() }
+    f.check(ts, next)
+    if j.find(table).is_some() {
+        if optional { f.add(.Caution, "$table already exists, so this does nothing even if the definition differs") }
+        return
+    }
+    for t in ts { if t.is("SELECT") { j.written.push(table.clone()) } }
+    // A name with a schema may exist outside the schema that was read.
+    if !table.contains(".") { j.fresh.push(table) }
+}
+
+priv fn Judge.create_index(j: Judge, ts: [Tok], mut f: Finding) {
+    let Option.Some(on) = ts.find_index { t => t.is("ON") } else { return f.unclear() }
+    if ts.find_index({ t => t.is("CONCURRENTLY") }).is_some() { f.add(.Unknown, "CONCURRENTLY cannot run in a migration, because migrations are transactions. Run it by hand") }
+    let (table, next) = j.table_at(ts, if tok(ts, on + 1).is("ONLY") { on + 2 } else { on + 1 })
+    f.check(ts, next)
+    if j.has_rows(table) {
+        f.add(.Caution, "blocks writes to $table while the index is built")
+        if tok(ts, 1).is("UNIQUE") { f.add(.Caution, "fails if $table has duplicates") }
+    }
+}
+
+priv fn Judge.drop(mut j: Judge, ts: [Tok], mut f: Finding) {
+    let what = std.text.lower(tok(ts, 1).text)
+    let cascade = ts[ts.len()-1].is("CASCADE")
+    if (what == "index" || what == "view") && !cascade {
+        return f.add(.Caution, if what == "index" { "queries can get slower, and a unique index no longer refuses duplicates" } else { "code that reads the view fails" })
+    }
+    if what != "table" {
+        if what != "type" && what != "sequence" { f.unclear() }
+        return f.add(.Destructive, "drops a $what${if cascade { " and everything that depends on it" } else { "" }}")
+    }
+    let i = if spells(ts, 2, "IF EXISTS") { 4u64 } else { 2u64 }
+    while i < ts.len() && ts[i].is_name() {
+        let (table, next) = j.table_at(ts, i)
+        if j.is_new(table) && !cascade { j.fresh.retain { x => x != table } } else { f.add(.Destructive, "drops $table and its rows") }
+        i = next + 1
+    }
+    if f.reasons.is_empty() && i < ts.len() { f.unclear() }
+}
+
+priv fn Judge.update(j: Judge, ts: [Tok], mut f: Finding) {
+    let (table, next) = j.table_at(ts, 1)
+    if tok(ts, next).is("AS") { next += 1 }
+    if !tok(ts, next).is("SET") && tok(ts, next).is_name() { next += 1 }
+    if !tok(ts, next).is("SET") { return f.unclear() }
+    f.check(ts, next)
+    if j.is_new(table) { return }
+    let columns: Vec<str> = []
+    let depth = 0u64
+    let i = next
+    while i < ts.len() && !(depth == 0 && in_words("FROM WHERE RETURNING", ts[i])) {
+        if depth == 0 && (i == next || ts[i].is(",")) { columns.push(name_of(tok(ts, i + 1), j.dialect)) }
+        if ts[i].is("(") { depth += 1 } else if ts[i].is(")") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    // Filling NULLs, or a column that this plan added, replaces nothing.
+    let only_null = columns.len() == 1 && tok(ts, i).is("WHERE") && name_of(tok(ts, i + 1), j.dialect) == columns[0] && spells(ts, i + 2, "IS NULL")
+        && ts[i..].find_index { t => t.is("OR") }.is_none()
+    let known = !j.renamed.contains(table)
+    let lost = columns.filter({ c => match j.find(table) { .Some(t) => !known || has_column(t, c, j.dialect), .None => true } })
+    if lost.is_empty() || only_null && known {
+        if j.has_rows(table) { f.add(.Caution, "locks the changed rows of $table until all migrations finish") }
+    } else { f.add(.Destructive, "overwrites ${std.text.join(lost, ", ")} in ${if tok(ts, i).is("WHERE") { "rows" } else { "every row" }} of $table") }
+}
+
+priv fn has_column(t: Table, name: str, dialect: sql.Dialect) -> bool {
+    t.columns.find_index { c => c.name == name || dialect is .Sqlite && std.text.eq_ignore_ascii_case(c.name, name) }.is_some()
+}
+
+priv fn Judge.alter(mut j: Judge, ts: [Tok], mut f: Finding) {
+    let i = if spells(ts, 2, "IF EXISTS") { 4u64 } else { 2u64 }
+    if tok(ts, i).is("ONLY") { i += 1 }
+    let (table, next) = j.table_at(ts, i)
+    let start = next
+    let depth = 0u64
+    for k in next..ts.len() + 1 {
+        if k == ts.len() || depth == 0 && ts[k].is(",") {
+            j.action(table, ts[start..k], mut f)
+            start = k + 1
+        } else if ts[k].is("(") { depth += 1 } else if ts[k].is(")") && depth > 0 { depth -= 1 }
+    }
+}
+
+priv fn has(ts: [Tok], words: str) -> bool {
+    for i in 0..ts.len() { if spells(ts, i, words) { return true } }
+    false
+}
+
+/// One action of ALTER TABLE.
+priv fn Judge.action(mut j: Judge, table: str, ts: [Tok], mut f: Finding) {
+    let rows = j.has_rows(table)
+    let i = if tok(ts, 1).is("COLUMN") { 2u64 } else { 1u64 }
+    if tok(ts, 0).is("RENAME") {
+        f.check(ts, 1)
+        j.renamed.push(table.clone())
+        j.renamed.push(name_of(ts[ts.len()-1], j.dialect))
+        if !j.is_new(table) { f.add(.Destructive, "a rename breaks running code that uses the old name") }
+    } else if tok(ts, 0).is("DROP") {
+        f.check(ts, 1)
+        if tok(ts, 1).is("CONSTRAINT") { return f.add(.Caution, "data that the constraint refused becomes possible") }
+        if spells(ts, i, "IF EXISTS") { i += 2 }
+        if !j.is_new(table) || has(ts, "CASCADE") { f.add(.Destructive, "drops $table.${tok(ts, i).text} and its data") }
+    } else if tok(ts, 0).is("ADD") {
+        f.check(ts, 1)
+        if in_words("CONSTRAINT PRIMARY UNIQUE CHECK FOREIGN EXCLUDE", tok(ts, 1)) {
+            if rows { f.add(.Caution, "locks $table while existing rows are checked, and fails if one does not fit") }
+            return
+        }
+        if spells(ts, i, "IF NOT EXISTS") { i += 3 }
+        if !tok(ts, i).is_name() { return f.unclear() }
+        if !rows { return }
+        let numbered = has(ts, "GENERATED") || in_words("SERIAL BIGSERIAL SMALLSERIAL", tok(ts, i + 1))
+        if (has(ts, "NOT NULL") || has(ts, "PRIMARY KEY")) && !numbered && (!has(ts, "DEFAULT") || has(ts, "DEFAULT NULL")) {
+            f.add(.Destructive, "$table has rows, and they do not fit: $table.${tok(ts, i).text} is NOT NULL without a default")
+        }
+        if has(ts, "PRIMARY") || has(ts, "UNIQUE") || has(ts, "CHECK") || has(ts, "REFERENCES") { f.add(.Caution, "locks $table while existing rows are checked") }
+        if !(j.dialect is .Sqlite) && (numbered || ts.find_index({ t => in_words(VOLATILE, t) }).is_some()) {
+            f.add(.Caution, "rewrites $table and blocks all access until done")
+        }
+    } else if tok(ts, 0).is("ALTER") {
+        let name = name_of(tok(ts, i), j.dialect)
+        i += 1
+        f.check(ts, i + 1)
+        if spells(ts, i, "SET DEFAULT") || spells(ts, i, "DROP DEFAULT") || spells(ts, i, "DROP NOT NULL") { return }
+        if spells(ts, i, "SET NOT NULL") {
+            if rows { f.add(.Destructive, "$table has rows, and any with a NULL $name does not fit. All access is blocked while they are checked") }
+            return
+        }
+        if spells(ts, i, "SET DATA") { i += 2 }
+        if !tok(ts, i).is("TYPE") { return f.unclear() }
+        if !rows { return }
+        let (to, end) = type_at(ts, i + 1, j.dialect)
+        let from = ""
+        if !j.renamed.contains(table) && j.find(table) is .Some(t) && t.column(name) is .Some(c) { from = c.ty.clone() }
+        let risk = if tok(ts, end).is("USING") || from == "" { Risk.Destructive } else { conversion(from, to) }
+        if risk is .Caution { f.add(risk, "rewrites $table and blocks all access until done") }
+        if risk is .Destructive { f.add(risk, "changing $table.$name from ${if from == "" { "its type" } else { from }} to $to can lose or refuse values") }
+    } else { f.unclear() }
+}

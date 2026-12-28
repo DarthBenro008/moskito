@@ -1,0 +1,336 @@
+namespace moskito.db
+
+fn step(version: i64, up: str) -> sql.Migration { sql.Migration { version, name: "step_$version", up: up.clone() } }
+
+/// Two applied migrations.
+fn base(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    [
+        step(1, "CREATE TABLE posts(id ${generated_key(dialect)}, title VARCHAR(50) NOT NULL UNIQUE, body TEXT DEFAULT 'none')"),
+        step(2, "CREATE TABLE notes(id ${generated_key(dialect)}, post BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE); CREATE INDEX notes_post ON notes(post DESC) WHERE post > 1"),
+    ]
+}
+
+fn with(dialect: sql.Dialect, more: [sql.Migration]) -> Vec<sql.Migration> {
+    let all = base(dialect)
+    for m in more { all.push(m.clone()) }
+    all
+}
+
+fn wipe() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS tags; DROP TABLE IF EXISTS extra; DROP TABLE IF EXISTS posts; DROP TABLE IF EXISTS schema_migrations")?
+}
+
+fn start() -> sql.Dialect needs { sql.Db } fails { sql.Error } {
+    wipe()?
+    let d = sql.Db.dialect()
+    let _ = migrate(base(d))?
+    // Not in a migration, so that a replay does not have these rows.
+    let _ = sql.exec("INSERT INTO posts(title) VALUES('a'), ('b')", [])?
+    d
+}
+
+/// Everything a dry run must leave alone.
+fn fingerprint() -> str needs { sql.Db } fails { sql.Error } {
+    let extra = if sql.Db.dialect() is .Sqlite { "" } else {
+        "${sql.scalar<i64>("SELECT last_value FROM posts_id_seq", [])?} ${sql.scalar<i64>("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'moskito%'", [])?}"
+    }
+    "${schema()?} ${applied()?} ${sql.scalar<i64>("SELECT count(*) FROM posts", [])?} $extra"
+}
+
+fn refusal(migrations: [sql.Migration], approval: str) -> str needs { sql.Db, Scratch } fails { sql.Error } {
+    try { "applied ${apply(migrations, approval)?.len()}" } catch {
+        Refused { code, .. } => code,
+        Failed { version, last_completed, rolled_back, .. } => "failed $version after $last_completed, undid $rolled_back",
+        e => fail e,
+    }
+}
+
+fn describes() needs { sql.Db } fails { sql.Error } {
+    let d = start()?
+    let s = schema()?
+    assert [t.name.clone() for t in s.tables] == ["notes", "posts"]
+    let posts = s.tables[1]
+    assert [c.text() for c in posts.columns][1] == "varchar(50) not null"
+    assert !posts.columns[0].nullable && posts.columns[2].nullable && posts.columns[2].default.is_some()
+    assert posts.primary_key == ["id"] && posts.unique == [["title"]] && posts.indexes.is_empty()
+    let notes = s.tables[0]
+    assert notes.indexes.len() == 1 && notes.indexes[0].columns == ["post DESC"] && notes.indexes[0].filter.contains("post > 1")
+    let f = notes.foreign_keys[0]
+    assert f.columns == ["post"] && f.table == "posts" && f.references == ["id"] && f.on_delete == "cascade" && f.on_update == "no action"
+    assert schema()? == s
+    let _ = d
+}
+
+fn plans_without_changing_anything() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    let all = with(d, [step(3, "ALTER TABLE posts ADD COLUMN lang TEXT; INSERT INTO posts(title) VALUES('c')"), step(4, "ALTER TABLE posts DROP COLUMN body")])
+    let before = fingerprint()?
+    let p = plan(all)?
+    assert fingerprint()? == before
+    assert p.drift.is_clean() && p.blocked == "" && p.applied.len() == 2
+    assert p.risk is .Destructive
+    assert [s.risk for s in p.pending[0].statements] == [Risk.Safe, .Safe]
+    assert [c.text() for c in p.pending[0].changes] == ["add column posts.lang: text"]
+    assert p.pending[1].changes.len() == 1 && p.pending[1].changes[0].action is .Drop
+    assert p.pending[1].statements[0].sql == "ALTER TABLE posts DROP COLUMN body"
+    // The same question has the same answer, and only that one.
+    assert plan(all)? == p
+    all[3].up = "ALTER TABLE posts DROP COLUMN title"
+    assert plan(all)?.approval != p.approval
+}
+
+fn guards() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    let all = with(d, [step(3, "ALTER TABLE posts DROP COLUMN body")])
+    let approval = plan(all)?.approval
+    assert refusal(all, "")? == "approval_required"
+    assert refusal(all, "0123456789abcdef")? == "approval_mismatch"
+    // An approval does not survive a different statement, or a change to the database.
+    assert refusal(with(d, [step(3, "ALTER TABLE posts DROP COLUMN body; CREATE TABLE tags(id INTEGER)")]), approval)? == "approval_mismatch"
+    sql.exec_script("CREATE TABLE extra(id INTEGER)")?
+    assert refusal(all, approval)? == "approval_mismatch"
+    sql.exec_script("DROP TABLE extra")?
+    assert schema()?.table("posts").is_some()
+    assert refusal(all, approval)? == "applied 1"
+    assert refusal(all, approval)? == "applied 0"
+    assert schema()?.tables[1].column("body").is_none()
+    // Unknown needs approval too. Harmless changes do not.
+    assert refusal(with(d, [step(3, "ALTER TABLE posts DROP COLUMN body"), step(4, "CREATE TABLE tags(id INTEGER)")]), "")? == "applied 1"
+}
+
+fn flags_a_required_column_only_when_there_are_rows() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    let all = with(d, [step(3, "ALTER TABLE posts ADD COLUMN author TEXT NOT NULL")])
+    assert plan(all)?.risk is .Destructive
+    let other = with(d, [step(3, "ALTER TABLE notes ADD COLUMN author TEXT NOT NULL")])
+    if !(d is .Sqlite) { assert plan(other)?.risk is .Safe }
+    // Even when approved it cannot work, and it leaves nothing behind.
+    let before = fingerprint()?
+    assert refusal(all, plan(all)?.approval)? != "applied 1"
+    assert fingerprint()? == before
+}
+
+fn rolls_back_all_of_them() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    let before = fingerprint()?
+    // It works on an empty database and fails on the rows of this one, halfway through migration 4.
+    let all = with(d, [step(3, "CREATE TABLE tags(id INTEGER)"), step(4, "CREATE TABLE extra(id INTEGER, t VARCHAR(50) UNIQUE); INSERT INTO extra(id, t) SELECT 1, 'same' FROM posts"), step(5, "CREATE INDEX x ON tags(id)")])
+    let p = plan(all)?
+    assert p.blocked == "" && !p.needs_approval()
+    assert refusal(all, "")? == "failed 4 after 2, undid [3, 4]"
+    if d is .Sqlite { assert fingerprint()? == before } else { assert schema()?.tables.len() == 2 && applied()?.len() == 2 }
+    // The fixed migration applies.
+    all[3].up = "CREATE TABLE extra(id INTEGER)"
+    assert refusal(all, "")? == "applied 3"
+}
+
+fn blocks_what_cannot_work() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    let p = plan(with(d, [step(3, "INSERT INTO absent(id) VALUES(1)")]))?
+    assert p.blocked.contains("step_3 fails on an empty database")
+    assert refusal(with(d, [step(3, "INSERT INTO absent(id) VALUES(1)")]), "")? == "blocked"
+    assert plan(with(d, [step(2, "CREATE TABLE tags(id INTEGER)")]))?.blocked.contains("ascending")
+    assert plan(with(d, [step(3, "CREATE TABLE 'tags")]))?.blocked != ""
+}
+
+fn finds_drift() needs { sql.Db, Scratch } fails { sql.Error } {
+    let d = start()?
+    assert drift(base(d))?.is_clean()
+
+    let edited = base(d)
+    edited[1].up.push(" ")
+    let x = plan(edited)?
+    assert x.drift.modified == [2] && x.blocked.contains("edited")
+    assert refusal(edited, x.approval)? == "blocked"
+
+    let _ = migrate(with(d, [step(5, "CREATE TABLE tags(id INTEGER)")]))?
+    let missing = drift(base(d))?
+    assert missing.missing == [5] && missing.schema.len() == 1 && missing.schema[0].text().starts_with("add table tags")
+    let late = with(d, [step(3, "CREATE TABLE extra(id INTEGER)"), step(5, "CREATE TABLE tags(id INTEGER)")])
+    let y = plan(late)?
+    assert y.drift.out_of_order == [3] && y.blocked != "" && refusal(late, "")? == "blocked"
+
+    sql.exec_script("ALTER TABLE posts ADD COLUMN sneaky INTEGER; DROP INDEX notes_post")?
+    let all = with(d, [step(5, "CREATE TABLE tags(id INTEGER)")])
+    assert [c.text().split(":")[0].clone() for c in drift(all)?.schema] == ["drop index notes_post on notes", "add column posts.sneaky"]
+    // A harmless migration still needs a look when its starting point is not the expected one.
+    all.push(step(6, "CREATE TABLE extra(id INTEGER)"))
+    assert plan(all)?.risk is .Unknown && refusal(all, "")? == "approval_required"
+}
+
+fn checks_at_startup() needs { sql.Db } fails { sql.Error } {
+    let d = sql.Db.dialect()
+    wipe()?
+    assert (try { ensure_current(base(d))?; "" } catch { NotCurrent { pending, .. } => std.text.join(pending, "+"), e => fail e }) == "1 step_1+2 step_2"
+    assert schema()?.tables.is_empty() && applied()?.is_empty()
+    let _ = migrate(base(d))?
+    ensure_current(base(d)) ?? { assert false }
+}
+
+fn exercise_plan() needs { sql.Db, Scratch } fails { sql.Error } {
+    describes()?
+    plans_without_changing_anything()?
+    guards()?
+    flags_a_required_column_only_when_there_are_rows()?
+    rolls_back_all_of_them()?
+    blocks_what_cannot_work()?
+    finds_drift()?
+    checks_at_startup()?
+}
+
+test "plan, guard, drift and recovery on SQLite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("moskito-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "app.db")?
+        provide { sql.sqlite.Memory } { provide { ScratchDb } { provide { sql.sqlite.Open(path, .{}) } {
+            exercise_plan()?
+            assert plan(base(.Sqlite))?.target.ends_with("/app.db")
+        } } }
+    }
+}
+
+test "a SQLite scratch database must be empty, and stays empty" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { provide { ScratchDb } {
+            let p = plan(base(.Sqlite))?
+            assert p.drift.is_clean() && p.pending[1].changes.len() > 0 && schema()?.tables.is_empty()
+            // Pointing it at the live database by mistake runs nothing there.
+            let _ = start()?
+            let q = plan(with(.Sqlite, [step(3, "DROP TABLE posts")]))?
+            assert q.drift.unverified.contains("not empty") && q.needs_approval() && schema()?.tables.len() == 2
+        } }
+    }
+}
+
+const SECRET: str = "hunter2-very-secret"
+
+/// Run `command` and return its status and stdout. Nothing it prints may hold a secret.
+fn output(args: Vec<str>, migrations: [sql.Migration]) -> (u8, str) needs { sql.Db, Scratch } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let status = command(args, migrations)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        for text in [out.clone(), std.sys.Stdio.Capture.stderr_text()?] {
+            assert !text.contains(SECRET) && !text.contains("://") && !text.contains(":moskito@")
+        }
+        if args.contains("--json") {
+            assert std.sys.Stdio.Capture.stderr_text()? == "" && out.lines().len() == 1
+            let v = std.json.Value.parse(out) ?? .Null
+            assert out.starts_with("{\"schema_version\":1,\"ok\":${status == 0},")
+            for key in ["code", "message", "data"] { assert (try v.get(key)).is_ok() }
+        }
+        (status, out)
+    }
+}
+
+fn commands() needs { sql.Db, Scratch } fails { sql.Error, std.sys.IoError, std.Malformed } {
+    let d = start()?
+    let all = with(d, [step(3, "ALTER TABLE posts DROP COLUMN body")])
+    assert output(["schema", "--json"], all)?.1.contains("\"type\":\"varchar(50)\"")
+    assert output(["diff", "--json"], all)?.0 == 0
+    let before = fingerprint()?
+    let dry: Vec<Vec<str>> = [["plan"], ["migrate", "--dry-run"]]
+    for args in dry {
+        let (status, text) = output(args, all)?
+        assert status == 0 && text.contains("[destructive] ALTER TABLE posts DROP COLUMN body") && text.contains("--approve ${plan(all)?.approval}")
+    }
+    let refused = output(["migrate", "--json"], all)?
+    assert refused.0 == 1 && refused.1.contains("\"code\":\"approval_required\"") && refused.1.contains("\"risk\":\"destructive\"")
+    assert fingerprint()? == before
+    let wrong: Vec<Vec<str>> = [[], ["frob"], ["plan", "--url", "postgres://u:$SECRET@h/db"], ["plan", "--approve", "x"], ["migrate", "--approve"], ["migrate", "--approve", ""]]
+    for args in wrong {
+        let json = args.clone()
+        json.push("--json")
+        let (status, text) = output(json, all)?
+        assert status == 2 && text.contains("\"code\":\"usage\"")
+    }
+    assert output(["migrate", "--json", "--approve", plan(all)?.approval], all)? == (0, "{\"schema_version\":1,\"ok\":true,\"code\":\"ok\",\"message\":\"Applied 3.\",\"data\":{\"applied\":[3]}}\n")
+    let broken = with(d, [all[2].clone(), step(4, "CREATE TABLE extra(t VARCHAR(50) UNIQUE); INSERT INTO extra(t) SELECT 'same' FROM posts")])
+    let failed = output(["migrate", "--json"], broken)?
+    assert failed.0 == 1 && failed.1.contains("\"version\":4") && failed.1.contains("\"last_completed\":3") && failed.1.contains("\"rolled_back\":[4]")
+    sql.exec_script("ALTER TABLE posts ADD COLUMN sneaky INTEGER")?
+    let drifted = output(["diff", "--json"], all)?
+    assert drifted.0 == 1 && drifted.1.contains("\"code\":\"drift\"") && drifted.1.contains("sneaky")
+}
+
+test "commands on SQLite print one JSON object and no secret" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { provide { ScratchDb } { provide { sql.sqlite.Memory } { commands()? } } }
+    }
+}
+
+/// Two runners start from the same approved plan. One applies it and the other finds it done.
+@inline
+fn two_runners(want: i64, run: || -> i64 from { run }) needs { std.tasks.Tasks } {
+    let ready = std.sync.Latch.new(2)
+    let total = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<i64, std.tasks.NoError>>()
+        for _ in 0..2 {
+            let t = fork { ready.count_down(); let _ = ready.wait_timeout(std.time.seconds(5)); run() }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { total += t.join_ok() }
+    }
+    assert total == want
+}
+
+fn applied_or_error(all: [sql.Migration], approval: str) -> i64 needs { sql.Db, Scratch } {
+    // Any error spoils the total.
+    let done: Option<Vec<i64>> = try apply(all, approval)
+    match done { .Some(versions) => versions.len().to_i64(), .None => 100 }
+}
+
+test "two runners with one approval apply it once on SQLite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("moskito-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "app.db")?
+        let all = with(.Sqlite, [step(3, "ALTER TABLE posts DROP COLUMN body")])
+        let approval = ""
+        provide { sql.sqlite.Memory } { provide { ScratchDb } { provide { sql.sqlite.Open(path, .{}) } {
+            let _ = start()?
+            approval = plan(all)?.approval
+        } } }
+        // As two processes would, each opens the file itself.
+        two_runners(1, || {
+            let r = try {
+                provide { sql.sqlite.Memory } { provide { ScratchDb } { provide { sql.sqlite.Open(path.clone(), .{}) } { applied_or_error(all, approval) } } }
+            }
+            r.unwrap_or(100)
+        })
+    }
+}
+
+fn add_post(title: str, broken: bool) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO posts(title) VALUES($title)")?
+        if broken { fail sql.Error.Usage }
+    })?
+}
+
+fn isolated(all: [sql.Migration]) needs { sql.Db } fails { sql.Error, NotATest } {
+    provide { TestDb(all) } {
+        let s = Sequence {}
+        assert s.text("t") == "t-1" && s.text("t") == "t-2"
+        assert (try sql.exec("INSERT INTO nowhere(id) VALUES(1)", [])).is_err()
+        assert sql.scalar<i64>("SELECT count(*) FROM posts", [])? == 0
+        assert (try add_post("c", true)).is_err() && (try add_post("d", false)).is_ok()
+        assert sql.scalar<i64>("SELECT count(*) FROM posts", [])? == 1
+        assert migrate(all)? == 0
+        ensure_current(all) ?? { assert false }
+    }
+    assert schema()?.tables.is_empty() && applied()?.is_empty()
+}
+
+test "a test database is migrated, isolated and leaves nothing on SQLite" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            isolated(base(.Sqlite))?
+            isolated(base(.Sqlite))?
+            sql.exec_script("CREATE TABLE mine(id INTEGER)")?
+            assert (try { isolated(base(.Sqlite))?; false } catch { NotATest.NotEmpty => true, e => fail e })
+            assert schema()?.tables.len() == 1
+        }
+    }
+}
