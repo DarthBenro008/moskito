@@ -1,0 +1,25 @@
+/// The route that every server in this folder answers. `bench net <port>` uses the io_uring engine
+/// of `moskito.net`, and `bench serve <port>` the default server.
+namespace bench
+
+@derive(std.Json)
+struct Post { id: i64, title: str, published: bool }
+
+@derive(http.Api)
+service Posts {
+    @http.get(path: "/posts/{id}")
+    fn get(id: i64) -> Post
+}
+
+layer Posts.Fixed: Posts {
+    fn get(id: i64) -> Post { Post { id, title: "Hello from the benchmark", published: true } }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Posts.Fixed, Posts.Http.App } {
+        let args = std.os.args()
+        let port = (std.num.parse_u64(args.get_cloned(1) ?? "") ?? 9200).to_u16()
+        if args.get_cloned(0) == .Some("net") { moskito.nethttp.serve(std.sys.SocketAddr.localhost(port))? }
+        else { moskito.serve(port, Posts.Http.contract(), .{})? }
+    }
+}
