@@ -1,0 +1,26 @@
+namespace auth
+
+fn get(path: str, token: str) -> http.Response needs { http.App } {
+    http.call(.Get, path, if token.is_empty() { "" } else { "Authorization: Bearer $token" })
+}
+
+test "who may call what" {
+    provide {
+        Auth.Tokens(std.Redacted.new("member-t0ken"), std.Redacted.new("admin-t0ken")),
+        Api.Live, Api.Http.App, Challenge
+    } {
+        assert get("/health", "").status == 200
+        for token in ["", "wrong", "member-t0ke", "member-t0ken2"] {
+            let refused = get("/me", token)
+            assert refused.status == 401
+            assert refused.header("WWW-Authenticate") == .Some("Bearer")
+        }
+        assert get("/me", "member-t0ken").status == 200
+        assert get("/me", "admin-t0ken").status == 200
+        assert get("/admin/report", "").status == 401
+        let forbidden = get("/admin/report", "member-t0ken")
+        assert forbidden.status == 403
+        assert forbidden.header("WWW-Authenticate") == .None
+        assert get("/admin/report", "admin-t0ken").status == 200
+    }
+}

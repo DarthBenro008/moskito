@@ -1,0 +1,38 @@
+namespace parallel
+
+test "late and failed sources are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Simulated } {
+        let all = gather(2, 2000000000)
+        assert (all.price, all.stock, all.rating) == (.Some(200), .Some(3), .Some(5))
+        assert all.missing.is_empty()
+
+        let failed = gather(7, 2000000000)
+        assert failed.stock == .None && failed.price == .Some(700)
+        assert failed.missing.len() == 1 && failed.missing[0] == Missing { source: .Stock, problem: .Failed }
+
+        let before = std.sys.Clock.now()
+        let late = gather(13, 500000000)
+        // The five-second source is cancelled, not waited for.
+        assert std.sys.Clock.now() - before < 3000000000
+        assert late.price == .Some(1300) && late.rating == .None
+        assert late.missing.len() == 1 && late.missing[0] == Missing { source: .Rating, problem: .Late }
+    }
+}
+
+/// Answers only once all three calls are in progress.
+layer Shop.Together: Shop {
+    let all: std.sync.Latch = std.sync.Latch.new(3)
+
+    fn ask(_source: Source, _sku: u64) -> u64 fails { Down } {
+        all.count_down()
+        if !all.wait_timeout(std.time.seconds(5)) { fail Down {} }
+        1
+    }
+}
+
+test "no source waits for another, however slow the machine is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Together, Quotes.Live, Quotes.Http.App, http.Call.Loopback } {
+        let quote = Quotes.Http.Client { base: "http://local" }.quote(1)?
+        assert quote.missing.is_empty()
+    }
+}

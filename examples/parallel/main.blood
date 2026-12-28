@@ -1,0 +1,83 @@
+/// One request asks three slow, independent sources at once. Whatever arrives before the deadline
+/// is returned, and the reply names each source that was late or failed.
+namespace parallel
+
+@derive(Copy, Eq, Show, std.Json)
+enum Source { Price, Stock, Rating }
+
+@derive(Copy, Show)
+struct Down {}
+
+/// The backends. Replace the layer with your database, cache and HTTP calls. It is `shareable`
+/// because several threads call it at once.
+shareable service Shop { fn ask(source: Source, sku: u64) -> u64 fails { Down } }
+
+@derive(Copy, Eq, Show, std.Json)
+enum Problem { Late, Failed }
+
+@derive(Copy, Eq, Show, std.Json)
+struct Missing { source: Source, problem: Problem }
+
+/// A partial answer is a value, not an error: the caller decides what it can do without.
+@derive(std.Json)
+struct Quote { sku: u64, price: Option<u64>, stock: Option<u64>, rating: Option<u64>, missing: Vec<Missing> }
+
+const SOURCES: [Source; 3] = [.Price, .Stock, .Rating]
+
+/// Forks one task per source. Each sends what it got over a channel, and this thread collects
+/// until all have answered or time is up.
+fn gather(sku: u64, limit_ns: u64) -> Quote needs { Shop, std.tasks.Tasks, std.sys.Clock } {
+    let replies = std.sync.Channel.new<(u64, Option<u64>)>(SOURCES.len())
+    defer replies.release()
+    let answers: Vec<Option<u64>> = [.None, .None, .None]
+    let problems: Vec<Option<Problem>> = [.Some(.Late), .Some(.Late), .Some(.Late)]
+    let deadline = std.sys.Clock.now() + limit_ns
+    // No task outlives the scope, so the forks may borrow `replies`.
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..SOURCES.len() {
+            tasks.push_linear(fork { let _ = replies.try_send((i, (try Shop.ask(SOURCES[i], sku)).ok())) })
+        }
+        for _ in 0..SOURCES.len() {
+            let now = std.sys.Clock.now()
+            let .Ok((i, answer)) = replies.recv_timeout(if now < deadline { deadline - now } else { 0 }) else { break }
+            answers[i] = answer
+            problems[i] = if answer.is_some() { .None } else { .Some(.Failed) }
+        }
+        // Stops the late ones. Cancelling wakes a sleep or a socket read, so the scope ends at once.
+        for t in move tasks { t.cancel() }
+    }
+    let missing: Vec<Missing> = []
+    for i in 0..SOURCES.len() {
+        if problems[i] is .Some(problem) { missing.push(Missing { source: SOURCES[i], problem }) }
+    }
+    Quote { sku, price: answers[0], stock: answers[1], rating: answers[2], missing }
+}
+
+@derive(http.Api)
+service Quotes {
+    @http.get(path: "/quotes/{sku}")
+    fn quote(sku: u64) -> Quote
+}
+
+layer Quotes.Live: Quotes needs { Shop, std.tasks.Tasks, std.sys.Clock } {
+    fn quote(sku: u64) -> Quote { gather(sku, 500000000) }
+}
+
+/// Stands in for real backends: each takes 100 ms. Stock is down for SKU 7, and the rating of
+/// SKU 13 takes five seconds.
+layer Shop.Simulated: Shop needs { std.tasks.Tasks } {
+    fn ask(source: Source, sku: u64) -> u64 fails { Down } {
+        let millis = if source == .Rating && sku == 13 { 5000 } else { 100 }
+        if (try std.tasks.sleep(std.time.millis(millis))) is .Err(_) { fail Down {} }
+        if source == .Stock && sku == 7 { fail Down {} }
+        match source { .Price => sku * 100, .Stock => 3, .Rating => 5 }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Shop.Simulated, Quotes.Live, Quotes.Http.App } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+        moskito.serve(port.to_u16(), Quotes.Http.contract(), .{})?
+    }
+}

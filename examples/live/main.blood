@@ -1,0 +1,120 @@
+/// Server-sent events: `GET /events` subscribes, and `POST /messages` reaches every subscriber.
+///
+/// One hub thread owns all open streams, and the rest of the program only sends it messages. So a
+/// slow client never blocks a publisher (`try_write` does not wait, and a client that is four
+/// events behind is dropped), an idle stream holds no thread, and a gone client is found by the
+/// next write, at the latest the heartbeat, and freed.
+namespace live
+
+linear enum Event {
+    Join { io: moskito.net.Exchange },
+    Say { text: str },
+}
+
+@derive(std.Json)
+struct Message { text: str }
+
+/// How many were subscribed when the message was queued.
+@derive(Copy, std.Json)
+struct Queued { subscribers: u64 }
+
+@derive(Copy, Show)
+struct Busy {}
+
+impl http.Status for Busy { fn status(_: Self) -> u16 { 503 } }
+
+@derive(http.Api)
+service Feed {
+    @http.post(path: "/messages", status: 202)
+    @http.body(message)
+    fn publish(message: Message) -> Queued fails { Busy }
+}
+
+layer Feed.Live(events: std.sync.Sink<Event>, count: std.sync.Atomic<u64>): Feed {
+    fn publish(message: Message) -> Queued fails { Busy } {
+        // The queue is bounded, so publishers cannot fill the memory.
+        if events.try_send(.Say { text: message.text.clone() }) is .Err(back) {
+            match move back { .Full { item } | .Closed { item } => discard(move item) }
+            fail Busy {}
+        }
+        Queued { subscribers: count.load(.Relaxed) }
+    }
+}
+
+/// Streams `/events`. Everything else goes to the typed routes.
+layer Streams(router: http.Router, events: std.sync.Sink<Event>): moskito.net.Handler needs { http.App } {
+    fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
+        moskito.nethttp.handle(router, method, target, head, body)
+    }
+    fn streams(method: [u8], target: [u8], _head: [u8]) -> bool {
+        std.bytes.eq(method, "GET") && std.bytes.eq(target, "/events")
+    }
+    fn stream(_method: [u8], _target: [u8], _head: [u8], move io: moskito.net.Exchange) {
+        // Hand the stream to the hub and free this worker.
+        if events.try_send(.Join { io }) is .Err(back) {
+            match move back { .Full { item } | .Closed { item } => discard(move item) }
+        }
+    }
+}
+
+fn discard(move event: Event) {
+    match move event { .Join { io } => io.cancel(), .Say { .. } => () }
+}
+
+fn hub(events: std.sync.Channel<Event>, count: std.sync.Atomic<u64>) {
+    let subscribers = Vec.new_linear<moskito.net.Exchange>()
+    loop {
+        let out = std.bytes.Bytes.new()
+        match move events.recv_timeout(15000000000) {
+            .Ok(event) => match move event {
+                .Join { io } => {
+                    // Counted before the greeting, so that whoever has read it is counted. A client
+                    // that has already left is dropped by the next write.
+                    count.store(subscribers.len() + 1, .Relaxed)
+                    io.start(moskito.net.Response { content_type: "text/event-stream", body: .Text(": connected\n\n") }) ?? ()
+                    subscribers.push_linear(move io)
+                    continue
+                },
+                .Say { text } => http.sse_event(mut out, "", "", text),
+            },
+            // A comment, which clients ignore.
+            .Err(.Timeout) => out.push_str(":\n\n"),
+            .Err(.Closed) => break,
+        }
+        let kept = Vec.new_linear<moskito.net.Exchange>()
+        for io in move subscribers {
+            if io.try_write(out.view_of()) ?? false { kept.push_linear(move io) } else { io.cancel() }
+        }
+        subscribers = move kept
+        count.store(subscribers.len(), .Relaxed)
+    }
+    for io in move subscribers { io.finish() }
+}
+
+fn serve(addr: std.sys.SocketAddr, count: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let events = std.sync.Channel.new<Event>(256)
+    defer events.close_drain(|move e: Event| { discard(move e) })
+    let publisher = events.sink()
+    defer publisher.release()
+    let joiner = events.sink()
+    defer joiner.release()
+    provide { Feed.Live(publisher, count), Feed.Http.App } {
+        let router = http.compile_app()?
+        // The hub is one long job: threads of `moskito.work` leave SIGINT and SIGTERM to the server.
+        moskito.work.run<u64, ()>(1, 1, |move _: u64| { hub(events, count) }, |start: std.sync.Sink<u64>| {
+            let _ = start.try_send(0)
+            defer events.close()
+            // Event streams never end by themselves, so do not wait long for them at shutdown.
+            provide { Streams(router, joiner) } { moskito.net.serve(addr, .{ workers: 4, drain_ms: 500 })? }
+        })
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
+        serve(std.sys.SocketAddr.localhost(port.to_u16()), std.sync.Atomic.new(0u64))?
+    }
+}

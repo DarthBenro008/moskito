@@ -17,7 +17,7 @@ jobs:
         run:
           - blood check && blood lint
           - blood test
-          - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/hello/smoke.sh
+          - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/hello/smoke.sh && examples/auth/smoke.sh && examples/parallel/smoke.sh && examples/live/smoke.sh
           - python3 packages/net/live.py
           - cli/tests/new.sh
           - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/tests/new.sh
