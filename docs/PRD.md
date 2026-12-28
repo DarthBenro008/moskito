@@ -1,6 +1,6 @@
 # Moskito product requirements
 
-**Draft 0.2 · 28 December 2026 · Early development**
+**Draft 0.3 · 28 December 2026 · Early development**
 
 Moskito is an AI-first, batteries-included backend framework for Blood. A developer or coding agent should be able to enter an unfamiliar project, discover how it works, add a database-backed feature and prove it works using local tools.
 
@@ -27,7 +27,7 @@ Coding agents are the first priority. API consumption follows, then optional fea
 
 Use Blood’s native types, services, layers, declared dependencies and typed failures wherever practical. Prefer a single typed definition that feeds routing, validation, inspection, testing and documentation. Keep persistence models separate from public input and response types so adding a private column cannot silently publish it.
 
-The [HTTP experiment](../examples/router/main.blood) demonstrates a typed service, implementation layer, generated client and loopback test. Its [smoke test](../examples/router/smoke.sh) records Blood’s current handling of malformed numeric paths. All Moskito commands, layouts and contracts below are proposed product behavior.
+The [HTTP experiment](../examples/router/main.blood) demonstrates a typed service, implementation layer, generated client and loopback test. Its [smoke test](../examples/router/smoke.sh) records Blood’s current handling of malformed numeric paths. The sections below describe the product we want. The [command reference](../cli/README.md) and the package READMEs describe what exists.
 
 ## 3. First complete workflow
 
@@ -37,19 +37,19 @@ A maintainer asks an agent to add posts with a title, body and publication flag.
 moskito new blog
 cd blog
 moskito inspect --json
+moskito openapi > openapi.json
 moskito db schema --json
 moskito generate resource posts title:string body:text published:bool --dry-run
 moskito generate resource posts title:string body:text published:bool
-moskito db diff --json
-moskito db migrate --dry-run
+moskito db plan --json
 moskito db migrate
 moskito check --json
 moskito test --json
-moskito api diff --base main --json
+moskito api diff openapi.json --json
 moskito dev
 ```
 
-The API comparison assumes an existing baseline branch. A new project can export its first contract with `moskito openapi`. A missing baseline must produce an actionable diagnostic.
+The API comparison needs a saved contract. Commit `openapi.json` with the application and compare against it. A missing baseline must produce an actionable diagnostic.
 
 **Expected result**
 
@@ -83,27 +83,7 @@ Every feature must support discovery, execution and verification. A local, versi
 - Keep inspection local by default. Inspection must work without starting application listeners or executing handlers. Live database inspection must be explicit and read-only.
 - Errors identify the affected field or source location where available, explain the failure and suggest a safe next step. A failed command exits nonzero even when it returns valid JSON.
 
-Example of a focused inspection result, with illustrative paths and identifiers:
-
-```json
-{
-  "schema_version": 1,
-  "ok": true,
-  "data": {
-    "id": "posts.create",
-    "method": "POST",
-    "path": "/posts",
-    "handler": "app/posts/handlers.blood",
-    "input": "CreatePost",
-    "output": "PostResponse",
-    "effects": [
-      {"operation": "insert", "table": "posts", "evidence": "declared"}
-    ],
-    "analysis_complete": false,
-    "tests": ["posts.create.valid", "posts.create.invalid"]
-  }
-}
-```
+The [command reference](../cli/README.md#inspect) documents the result of `inspect`.
 
 ### 4.2 HTTP and contracts
 
@@ -144,19 +124,16 @@ In-process messages are lost if the process dies. Durable queues that survive a 
 
 ### 4.5 Conventions and verification
 
-Use a feature-oriented default layout so an agent can find related code together. Confirm final paths against Blood’s package rules during prototyping.
+Keep everything about one feature in one file and its tests in the file next to it, so an agent can read a whole feature at once.
 
 ```text
-package.blood
-package.lock
-main.blood
+workspace.blood  package.lock  .gitignore
 app/
-  posts/
-    model.blood
-    contracts.blood
-    handlers.blood
-    tests.blood
-migrations/
+  main.blood           routes, settings, migrations and layers
+  database.blood       how a failed query is reported
+  posts.blood          types, routes, SQL and migration of one resource
+  posts_tests.blood
+moskito/  web/  db/    framework source, until Moskito is published
 ```
 
 - Validate typed configuration at startup. Report missing variable names without printing secret values. Use local defaults for development and explicit targets for external databases.
@@ -177,7 +154,11 @@ migrations/
 
 **P2** explores optional model providers, AI streaming protocols, vector integrations, tool workflows and usage accounting. Prioritize these using real applications.
 
-**Outside the initial scope** are a custom HTTP stack, full ORM, hosted deployment platform, template engine and autonomous production changes. Production readiness requires separate operational and security review.
+**Cloudflare Workers.** The same typed application also compiles to WebAssembly and runs on Workers, with Durable Object SQLite as its database. This stays an optional package. PostgreSQL, threads and background work are not available there.
+
+**HTTP engine.** Applications run on Blood’s `http` server by default. `moskito.net` is our own engine for workloads that need more connections or lower CPU per request. It becomes the default only if it is at least as good with blocking handlers, and supports TLS.
+
+**Outside the initial scope** are a full ORM, hosted deployment platform, template engine and autonomous production changes. Production readiness requires separate operational and security review.
 
 ## 6. How we measure AI-first development
 
@@ -201,9 +182,8 @@ Measure completion without human intervention, first-pass compilation, elapsed t
 
 ## 7. Questions to resolve before stabilizing the API
 
-1. How will Moskito publish full schemas and source locations? Blood’s derives expose types and routes but no source lines ([findings](feasibility.md)).
-2. Which SQL features and pooling primitives are reliable on the pinned toolchain? Publish a supported type and dialect matrix.
-3. How will CLI and package versions negotiate metadata changes? Test mismatches and return actionable upgrade instructions.
+1. Which SQL features and pooling primitives are reliable on the pinned toolchain? Publish a supported type and dialect matrix.
+2. How will a project take a new framework version? Projects hold a copy of the framework source, so an upgrade must replace it without touching the application.
 
 ## References
 
