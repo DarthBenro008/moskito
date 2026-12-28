@@ -1,0 +1,213 @@
+namespace moskito.cli
+
+/// The project's API as an OpenAPI 3.1 document. Whatever could not be described exactly is marked
+/// `x-moskito-inexact` rather than guessed.
+fn openapi(title: str, version: str, entries: Vec<Entry>, types: Vec<TypeInfo>) -> str {
+    let w = std.json.Writer.new()
+    w.object({ mut w => {
+        w.field_str("openapi", "3.1.0")
+        w.field_object("info", { mut w => {
+            w.field_str("title", title)
+            w.field_str("version", version)
+        } })
+        w.field_object("paths", { mut w => {
+            let done = Vec.new<str>()
+            for first in entries {
+                if done.contains(first.path) { continue }
+                done.push(first.path.clone())
+                w.field_object(first.path, { mut w => {
+                    for e in entries { if e.path == first.path { operation_doc(mut w, e, types) } }
+                } })
+            }
+        } })
+        w.field_object("components", { mut w => {
+            let sent = Vec.new<Entry>()
+            for e in entries { let copy = e.clone(); copy.output = .None; sent.push(copy) }
+            let read = referenced(sent, types)
+            w.field_object("schemas", { mut w => {
+                for t in referenced(entries, types) { component(mut w, t, types, read.any({ x => x.name == t.name })) }
+            } })
+        } })
+    } })
+    std.json.format_pretty(w.finish()) ?? ""
+}
+
+fn operation_doc(mut w: std.json.Writer, e: Entry, types: Vec<TypeInfo>) {
+    w.field_object(std.text.lower(e.method), { mut w => {
+        w.field_str("operationId", e.id)
+        if !e.summary.is_empty() { w.field_str("summary", e.summary) }
+        w.field_array("tags", { mut w => w.str(last(e.service)) })
+        if !e.params.is_empty() {
+            w.field_array("parameters", { mut w => {
+                for p in e.params {
+                    w.object({ mut w => {
+                        w.field_str("name", p.name)
+                        w.field_str("in", p.location)
+                        w.field_bool("required", p.required)
+                        // Absence is `required: false`, not a null value.
+                        w.key("schema")
+                        schema(mut w, inner(p.type_name, "Option") ?? p.type_name.clone(), types)
+                    } })
+                }
+            } })
+        }
+        if e.input is .Some(input) {
+            w.field_object("requestBody", { mut w => {
+                w.field_bool("required", true)
+                match e.encoding {
+                    "form" => media(mut w, "application/x-www-form-urlencoded", input, types),
+                    "rawbody" => media(mut w, "application/octet-stream", "str", types),
+                    _ => media(mut w, "application/json", input, types),
+                }
+            } })
+        }
+        w.field_object("responses", { mut w => {
+            w.field_object("${e.status}", { mut w => {
+                w.field_str("description", http_phrase(e.status))
+                if e.output is .Some(output) { success(mut w, output, types) }
+            } })
+            let known: Vec<u16> = [e.status]
+            // What the framework itself answers before a handler runs.
+            if e.params.any({ p => p.type_name != "str" && p.type_name != "Option<str>" }) { error_answer(mut w, e, 400, "Invalid parameter", mut known) }
+            if e.input.is_some() { error_answer(mut w, e, 422, "Invalid body", mut known) }
+            for x in e.errors { if x.status is .Some(status) { error_answer(mut w, e, status, "", mut known) } }
+            let unknown = [x.name.clone() for x in e.errors if x.status.is_none()]
+            if !unknown.is_empty() {
+                w.field_object("default", { mut w => w.field_str("description", std.text.join(unknown, ", ")) })
+            }
+        } })
+        if e.effects is .Some(f) {
+            w.field_object("x-moskito-effects", { mut w => {
+                w.field("reads", f.reads)
+                w.field("writes", f.writes)
+            } })
+        }
+    } })
+}
+
+/// One answer per status, naming every error that gives it.
+fn error_answer(mut w: std.json.Writer, e: Entry, status: u16, reason: str, mut known: Vec<u16>) {
+    if known.contains(status) { return }
+    known.push(status)
+    let names = [x.name.clone() for x in e.errors if x.status == .Some(status)]
+    if !reason.is_empty() { names.push(reason.clone()) }
+    w.field_object("$status", { mut w => w.field_str("description", std.text.join(names, ", ")) })
+}
+
+fn success(mut w: std.json.Writer, output: str, types: Vec<TypeInfo>) {
+    let ty = inner(output, "http.With") ?? output.clone()
+    match ty {
+        "()" => {},
+        "http.Response" => w.field_bool("x-moskito-inexact", true),
+        "str" => media(mut w, "text/plain", ty, types),
+        "Vec<u8>" => media(mut w, "application/octet-stream", "str", types),
+        _ => media(mut w, "application/json", ty, types),
+    }
+}
+
+fn media(mut w: std.json.Writer, kind: str, ty: str, types: Vec<TypeInfo>) {
+    w.field_object("content", { mut w => {
+        w.field_object(kind, { mut w => {
+            w.key("schema")
+            schema(mut w, ty, types)
+        } })
+    } })
+}
+
+/// `read` is whether a request can carry `t`. Clients may leave an optional field out, but
+/// responses always write it, as null when empty.
+fn component(mut w: std.json.Writer, t: TypeInfo, types: Vec<TypeInfo>, read: bool) {
+    w.field_object(component_name(t.name), { mut w => {
+        if !t.exact { w.field_bool("x-moskito-inexact", true) }
+        if t.kind == "enum" {
+            if t.exact {
+                w.field_str("type", "string")
+                w.field("enum", t.variants)
+            }
+            return
+        }
+        if t.kind == "refined" {
+            if scalar(t.base) is .Some(kind) { w.field_str("type", kind); limits(mut w, t.base) }
+            w.field_str("x-moskito-rule", t.rule)
+            return
+        }
+        w.field_str("type", "object")
+        let required = [f.wire.clone() for f in t.fields if !f.omit_empty && !(read && f.optional)]
+        if !required.is_empty() { w.field("required", required) }
+        w.field_object("properties", { mut w => {
+            for f in t.fields {
+                w.key(f.wire)
+                schema(mut w, f.type_name, types)
+            }
+        } })
+    } })
+}
+
+/// The schema of a Blood type written as `inspect` writes it: `Option<Vec<app.Post>>`.
+fn schema(mut w: std.json.Writer, ty: str, types: Vec<TypeInfo>) {
+    if inner(ty, "Option") is .Some(some) {
+        if scalar(some) is .Some(kind) {
+            w.object({ mut w => {
+                let kinds: Vec<str> = [kind, "null"]
+                w.field("type", kinds)
+                limits(mut w, some)
+            } })
+        } else {
+            w.object({ mut w => w.field_array("anyOf", { mut w => {
+                schema(mut w, some, types)
+                w.object({ mut w => w.field_str("type", "null") })
+            } }) })
+        }
+        return
+    }
+    w.object({ mut w => {
+        if scalar(ty) is .Some(kind) {
+            w.field_str("type", kind)
+            limits(mut w, ty)
+        } else if inner(ty, "Vec") is .Some(item) {
+            w.field_str("type", "array")
+            w.key("items")
+            schema(mut w, item, types)
+        } else if inner(ty, "Map") is .Some(pair) && pair.starts_with("str, ") {
+            w.field_str("type", "object")
+            w.key("additionalProperties")
+            schema(mut w, pair[5..pair.len()], types)
+        } else if types.any({ t => t.name == ty }) {
+            w.field_str("$$ref", "#/components/schemas/".concat(component_name(ty)))
+        } else { w.field_bool("x-moskito-inexact", true) }
+    } })
+}
+
+/// `X` when `ty` is `name<X>`.
+fn inner(ty: str, name: str) -> Option<str> {
+    if ty.starts_with(name.concat("<")) && ty.ends_with(">") { .Some(ty[name.len() + 1..ty.len() - 1].clone()) } else { .None }
+}
+
+fn scalar(ty: str) -> Option<str> {
+    match ty {
+        "str" => .Some("string"),
+        "bool" => .Some("boolean"),
+        "f32" | "f64" => .Some("number"),
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => .Some("integer"),
+        _ => .None,
+    }
+}
+
+/// 64-bit limits are left out: JavaScript cannot represent them exactly.
+fn limits(mut w: std.json.Writer, ty: str) {
+    let (low, high): (i64, i64) = match ty {
+        "u8" => (0, 255), "u16" => (0, 65535), "u32" => (0, 4294967295),
+        "i8" => (-128, 127), "i16" => (-32768, 32767), "i32" => (-2147483648, 2147483647),
+        "u64" => { w.field_i64("minimum", 0); return },
+        "i64" => { w.field_str("format", "int64"); return },
+        _ => return,
+    }
+    w.field_i64("minimum", low)
+    w.field_i64("maximum", high)
+}
+
+fn component_name(ty: str) -> str { ty.replace("<", "_").replace(">", "").replace(", ", "_") }
+
+fn http_phrase(status: u16) -> str {
+    match status { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", _ => "Success" }
+}

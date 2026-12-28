@@ -14,14 +14,16 @@ Blood also ships more than the PRD assumed: typed tables, a query builder, trans
 | Can route closures keep typed dependencies and failures? | No. A stored `fn` cannot capture, and its type accepts neither `needs` nor `fails`. **Services with `@derive(http.Api)` are the default syntax.** They also took half the code of the closure version in our probe (12 lines against 24). |
 | Can malformed parameters be told apart from missing paths? | Yes. `moskito.StrictParams` rechecks parameters only after a 404 on a matched route, so successful requests pay nothing, and it reads types from the generated contract. |
 | Which SQL features are reliable? | See [SQL](#sql). |
-| How will CLI and package versions negotiate metadata? | Partly answered. `inspect` output carries `schema_version`. Mismatch handling needs a CLI to test against. |
+| How will CLI and package versions negotiate metadata? | They need not for inspection. The CLI reflects on the project's sources with the project's own compiler and packages, so no metadata format crosses between CLI and package versions. Its output carries `schema_version`. |
 
 ## Gaps in Blood that Moskito has to cover
 
-- **Contract type names are short.** `Post.Draft` is reported as `Draft`, so two types can share a name. A derive can see the full path, so Moskito can fix this.
-- **Mounted routes are under-described.** The contract omits captures in the mount path. `inspect` reports them with type `unknown`. With mounts, `route_id` is also not an index into the contract, so Moskito finds routes by pattern.
+- **Contract type names are short.** `Post.Draft` is reported as `Draft`, so two types can share a name. Closed: `moskito inspect` reads full names, fields, defaults and refinements from a derive.
+- **Mounted routes are under-described.** The contract omits captures in the mount path and names operations without their resource. Closed for inspection: the mount's own signature gives the capture types and ids such as `posts.create`. With mounts, `route_id` is also not an index into the contract, so Moskito finds routes by pattern. `StrictParams` still skips mount captures.
 - **OpenAPI output is a summary.** It has no parameters, request bodies, schemas or error responses.
-- **No source locations in derives.** `blood map --json` gives a file for each definition but no line. The CLI will have to join the two.
+- **No source locations in derives.** `blood map --json` gives a file for each definition but no line. Closed: the CLI finds the text from `blood show` in that file and claims a line only for exactly one match.
+- **A derive cannot be applied from outside.** Reflection needs the derive on the service, so the CLI adds it to a copy of the project.
+- **Method calls are missing from `blood show --callers`.** A test that calls `api.create(..)` is not listed as a caller of the client method, so tests are matched to services, not routes.
 - **No effect inference.** A derive cannot see what the implementing layer needs. Effects are declared with `@moskito.effects`, labelled `declared`, and `null` when absent.
 - **`http.serve` stops abruptly.** SIGTERM drops open requests and skips cleanup. The kernel also held the port for 20 to 30 ms after exit, so an immediate restart failed to bind. `moskito.serve` shuts down cleanly, and 20 of 20 immediate restarts then succeeded.
 - **A trap ends the process.** An out-of-range index in one handler stops the whole server. A sanitized 500 for unexpected failures, as the PRD asks, is only possible for declared failures.

@@ -45,20 +45,3 @@ test "posts on postgres" {
         }
     }
 }
-
-test "inspect lists routes, inputs and errors" {
-    let doc = std.json.decode<moskito.Inspection>(moskito.inspect(Posts.Http.contract(), Posts.effects()))?
-    assert doc.ok && doc.schema_version == moskito.SCHEMA_VERSION
-    assert doc.data[0].id == "Posts.get"
-    assert doc.data[0].params[0].location == "path"
-    assert doc.data[1].method == "POST"
-    assert doc.data[1].params[0].type_name == "Draft"
-    assert doc.data[1].errors == ["Failure"]
-    let .Some(effects) = doc.data[1].effects else { assert false; return }
-    assert effects.writes == ["posts", "titles"]
-}
-
-test "undeclared effects are unknown" {
-    let doc = std.json.decode<moskito.Inspection>(moskito.inspect(Posts.Http.contract(), ""))?
-    assert doc.data[0].effects is .None
-}

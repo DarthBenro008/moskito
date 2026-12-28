@@ -36,10 +36,3 @@ test "strict params follow mounts, escapes and every type" {
         assert http.call(.Get, "/last/x").status == 404
     }
 }
-
-test "inspect reports captures the contract omits" {
-    let doc = std.json.decode<Inspection>(inspect(Root.Http.contract(), ""))?
-    let seen = [r.path.concat(" ").concat(std.text.join([p.name.concat(":").concat(p.type_name) for p in r.params], ",")) for r in doc.data]
-    assert seen.contains("/orgs/{org}/items/{item} item:u8,org:unknown")
-    assert seen.contains("/last/{name}/{on} name:str,on:bool")
-}

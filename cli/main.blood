@@ -20,7 +20,9 @@ fn Plan.add(mut p: Plan, move path: str, move body: str) {
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let r = try { run(args)? } catch {
+        let command = args.get_cloned(0) ?? ""
+        if command != "new" && command != "generate" { return answer(args)? }
+        let r = try { run(args, checkout())? } catch {
             Usage { message } => Report { ok: false, code: "usage", message },
             Refusal { message } => Report { ok: false, code: "refused", message },
             std.sys.IoError { path, kind } => Report { ok: false, code: "io", message: "$path ($kind). Check paths and permissions." },
@@ -37,14 +39,20 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     }
 }
 
-fn run(args: Vec<str>) -> Report needs { std.sys.Fs, std.sys.Env } fails { Usage, Refusal, std.sys.IoError } {
+/// The checkout this command was built in by `install.sh`, or the current directory.
+fn checkout() -> str needs { std.sys.Fs, std.sys.Process } {
+    let root = parent(parent(std.sys.Process.self_path() ?? ""))
+    if std.sys.Fs.exists("$root/moskito/moskito.blood") ?? false { root } else { "." }
+}
+
+fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sys.Env } fails { Usage, Refusal, std.sys.IoError } {
     let words = [a.clone() for a in args if a != "--json" && a != "--dry-run"]
     let p = Plan {}
     p.report.dry_run = args.contains("--dry-run")
     if words.len() >= 2 && words[0] == "new" {
         validate(words[1])?
         let db = "sqlite"
-        let root = std.sys.Env.var("MOSKITO_ROOT") ?? "."
+        let root = std.sys.Env.var("MOSKITO_ROOT") ?? checkout.clone()
         let i = 2u64
         while i < words.len() {
             if i + 1 >= words.len() || words[i+1].starts_with("--") { fail Usage { message: USAGE } }

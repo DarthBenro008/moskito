@@ -23,7 +23,7 @@ fn SERVICE.Row.public(r: SERVICE.Row) -> SERVICE.Output {
     SERVICE.Output { id: r.id, MAPPING }
 }
 
-@derive(http.Api, moskito.Effects)
+@derive(http.Api)
 service SERVICE {
     /// Up to 100 rows in id order. For the next page, pass the last id as `after`.
     @moskito.effects(reads: "RESOURCE")

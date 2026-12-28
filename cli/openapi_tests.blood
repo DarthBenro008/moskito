@@ -1,0 +1,67 @@
+namespace moskito.cli
+
+fn field_of(name: str, ty: str) -> Member {
+    Member { name: name.clone(), wire: name.clone(), type_name: ty.clone(), optional: ty.starts_with("Option<"), omit_empty: false }
+}
+
+fn sample_types() -> Vec<TypeInfo> {
+    [
+        TypeInfo { name: "app.Post", kind: "struct", exact: true, fields: [field_of("id", "i64"), field_of("state", "app.State"), field_of("note", "Option<str>"), field_of("port", "app.Port"), field_of("kids", "Vec<app.Post>"), field_of("size", "u8")], variants: [] },
+        TypeInfo { name: "app.State", kind: "enum", exact: true, fields: [], variants: ["Draft", "Live"] },
+        TypeInfo { name: "app.Port", kind: "refined", exact: true, fields: [], variants: [], base: "u16", rule: "self > 0" },
+        TypeInfo { name: "app.Unused", kind: "struct", exact: true, fields: [], variants: [] },
+    ]
+}
+
+fn sample_entry() -> Entry {
+    Entry {
+        id: "posts.save", method: "POST", path: "/posts/{id}", status: 201, summary: "Save \"it\".", service: "app.Posts", operation: "save",
+        input: .Some("app.Post"), output: .Some("Vec<app.Post>"),
+        params: [Input { name: "id", location: "path", type_name: "i64", required: true }, Input { name: "tag", location: "query", type_name: "Option<str>", required: false }],
+        errors: [ErrorStatus { name: "app.Taken", status: .Some(409) }, ErrorStatus { name: "app.Stale", status: .Some(409) }, ErrorStatus { name: "app.Odd", status: .None }],
+        effects: .Some(Effects { evidence: "declared", reads: [], writes: ["posts"] }),
+    }
+}
+
+test "a route becomes a complete OpenAPI operation" {
+    let doc = std.json.Value.parse(openapi("shop", "1", [sample_entry()], sample_types()))?
+    assert at(doc, "openapi") == .Str { value: "3.1.0" }
+    let route = routes(doc)[0]
+    assert route.name == "POST /posts/{id}"
+    let wants: Vec<(str, str)> = [
+        ("operationId", "\"posts.save\""), ("summary", "\"Save \\\"it\\\".\""), ("tags", "[\"Posts\"]"),
+        ("parameters", "[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"format\":\"int64\"}},{\"name\":\"tag\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\"}}]"),
+        ("requestBody", "{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/app.Post\"}}}}"),
+        ("x-moskito-effects", "{\"reads\":[],\"writes\":[\"posts\"]}"),
+    ]
+    for (key, want) in wants { assert std.json.encode(at(route.op, key)) == want }
+    let answers = members(at(route.op, "responses"))
+    assert [a.0.clone() for a in answers] == ["201", "400", "422", "409", "default"]
+    assert at(answers[3].1, "description") == .Str { value: "app.Taken, app.Stale" }
+}
+
+test "only types in use are described, exactly or marked" {
+    let doc = std.json.Value.parse(openapi("shop", "1", [sample_entry()], sample_types()))?
+    let known = at(at(doc, "components"), "schemas")
+    assert [m.0.clone() for m in members(known)] == ["app.Post", "app.State", "app.Port"]
+    let post = at(known, "app.Post")
+    assert std.json.encode(at(post, "required")) == "[\"id\",\"state\",\"port\",\"kids\",\"size\"]"
+    let output_only = sample_entry()
+    output_only.input = .None
+    let answer = std.json.Value.parse(openapi("shop", "1", [output_only], sample_types()))?
+    assert items(at(at(at(at(answer, "components"), "schemas"), "app.Post"), "required")).len() == 6
+    let fields = at(post, "properties")
+    assert std.json.encode(at(fields, "note")) == "{\"type\":[\"string\",\"null\"]}"
+    assert std.json.encode(at(fields, "size")) == "{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}"
+    assert std.json.encode(at(at(fields, "kids"), "items")) == "{\"$$ref\":\"#/components/schemas/app.Post\"}"
+    assert std.json.encode(at(known, "app.State")) == "{\"type\":\"string\",\"enum\":[\"Draft\",\"Live\"]}"
+    assert at(at(known, "app.Port"), "x-moskito-rule") == .Str { value: "self > 0" }
+}
+
+test "a type nothing describes is marked, not guessed" {
+    let e = sample_entry()
+    e.output = .Some("app.Secret")
+    let doc = openapi("shop", "1", [e], sample_types())
+    assert doc.contains("x-moskito-inexact")
+    assert api_diff(std.json.Value.parse(doc)?, std.json.Value.parse(doc)?).all({ c => !c.breaking })
+}

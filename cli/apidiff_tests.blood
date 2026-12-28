@@ -1,0 +1,96 @@
+namespace moskito.cli
+
+/// `POST /posts/{id}` taking and returning `Post`, with the given parts.
+fn sample_api(params: str, required: str, fields: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r##"{"paths":{"/posts/{id}":{"post":{"operationId":"Posts.save","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}PARAMS],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Post"}}}},
+        "responses":{"200":{"description":"","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Post"}}}},"404":{"description":""}}}}},
+        "components":{"schemas":{"Post":{"type":"object","required":[REQUIRED],"properties":{FIELDS}}}}}"##
+        .replace("PARAMS", params).replace("REQUIRED", required).replace("FIELDS", fields))?
+}
+
+fn lines(changes: Vec<Change>) -> str {
+    std.text.join(["${if c.breaking { "!" } else { "+" }}${c.at}: ${c.message}" for c in changes], "\n")
+}
+
+fn size(schema: str) -> std.json.Value fails { std.json.Bad } { sample_api("", "", "\"size\":$schema")? }
+
+fn swap(old: std.json.Value, from: str, to: str) -> str fails { std.json.Bad } {
+    lines(api_diff(old, std.json.Value.parse(std.json.encode(old).replace(from, to))?))
+}
+
+const TITLE: str = "\"title\":{\"type\":\"string\"}"
+
+test "an unchanged api has no changes" {
+    let doc = sample_api("", "\"title\"", TITLE)?
+    assert api_diff(doc, doc).is_empty()
+}
+
+test "renaming a capture is not a change, removing and adding a route is" {
+    let old = sample_api("", "\"title\"", TITLE)?
+    let renamed = std.json.Value.parse(std.json.encode(old).replace("{id}", "{post}").replace("\"name\":\"id\"", "\"name\":\"post\""))?
+    assert api_diff(old, renamed).is_empty()
+    let moved = std.json.Value.parse(std.json.encode(old).replace("/posts/", "/articles/"))?
+    assert lines(api_diff(old, moved)) == "!: route removed\n+: route added"
+    assert api_diff(old, moved)[0].route == "POST /posts/{id}"
+}
+
+test "each field change is judged by who sends the field" {
+    let old = sample_api("", "\"title\"", TITLE)?
+    let cases: Vec<(str, str, str)> = [
+        // An optional field may be added.
+        ("\"title\"", "\"title\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}", "+body.note: field added\n+200 response.note: field added"),
+        // Old clients never send a new required field.
+        ("\"title\",\"note\"", "\"title\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}", "!body.note: required field added\n+200 response.note: field added"),
+        ("", "", "!body.title: is no longer read\n!200 response.title: is no longer sent"),
+        // Clients may omit it from now on, but can no longer rely on receiving it.
+        ("", TITLE, "!200 response.title: may now be missing"),
+        ("\"title\"", "\"title\":{\"type\":\"integer\"}", "!body.title: type changed from string to integer\n!200 response.title: type changed from string to integer"),
+        // Accepting null is safe, sending it is not.
+        ("\"title\"", "\"title\":{\"type\":[\"string\",\"null\"]}", "!200 response.title: type changed from string to string or null"),
+        ("\"title\"", "\"title\":{\"type\":\"string\",\"enum\":[\"a\"]}", "!body.title: now accepts only fixed values"),
+        ("\"title\"", "\"title\":{\"type\":\"string\",\"x-moskito-rule\":\"self.len() > 0\"}", "!body.title: x-moskito-rule changed from null to \"self.len() > 0\""),
+    ]
+    for (required, fields, want) in cases {
+        let got = lines(api_diff(old, sample_api("", required, fields)?))
+        assert got == want
+    }
+}
+
+test "limits and fixed values may loosen for requests and tighten for responses" {
+    let narrow = size("{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}")?
+    let wide = size("{\"type\":\"number\",\"minimum\":-5}")?
+    assert lines(api_diff(narrow, wide)) == "!200 response.size: type changed from integer to number"
+    assert lines(api_diff(wide, narrow)) == "!body.size: type changed from number to integer"
+    let low = size("{\"type\":\"integer\",\"minimum\":0}")?
+    let high = size("{\"type\":\"integer\",\"minimum\":1}")?
+    assert lines(api_diff(low, high)) == "!body.size: minimum changed from 0 to 1"
+    assert lines(api_diff(high, low)) == "!200 response.size: minimum changed from 1 to 0"
+    let one = size("{\"type\":\"string\",\"enum\":[\"a\"]}")?
+    let two = size("{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}")?
+    assert lines(api_diff(one, two)) == "!200 response.size: can now be \"b\""
+    assert lines(api_diff(two, one)) == "!body.size: no longer accepts \"b\""
+}
+
+test "parameters, statuses and operation names" {
+    let old = sample_api("", "", "")?
+    let optional = sample_api(",{\"name\":\"tag\",\"in\":\"query\",\"schema\":{\"type\":\"string\"}}", "", "")?
+    let required = sample_api(",{\"name\":\"tag\",\"in\":\"query\",\"required\":true,\"schema\":{\"type\":\"string\"}}", "", "")?
+    assert lines(api_diff(old, optional)) == "+query tag: optional parameter added"
+    assert lines(api_diff(old, required)) == "!query tag: required parameter added"
+    assert lines(api_diff(optional, required)) == "!query tag: is now required"
+    assert lines(api_diff(required, optional)) == ""
+    // A dropped filter still answers 200, with rows the client asked not to get.
+    assert lines(api_diff(optional, old)) == "!query tag: is no longer read"
+    assert swap(old, "\"200\"", "\"201\"")? == "!200 response: is no longer sent\n+201 response: is now possible"
+    assert swap(old, "\"404\"", "\"409\"")? == "+404 response: is no longer sent\n+409 response: is now possible"
+    assert swap(old, "Posts.save", "Posts.put")?.starts_with("!operationId: renamed")
+}
+
+test "a type that contains itself ends" {
+    let tree = "\"title\":{\"type\":\"string\"},\"kids\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/Post\"}}"
+    let old = sample_api("", "", tree)?
+    let got = api_diff(old, sample_api("", "", tree.replace("\"string\"", "\"integer\""))?)
+    assert got.len() == 2
+    assert got[0].at == "body.title"
+}

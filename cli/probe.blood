@@ -1,0 +1,236 @@
+namespace moskito.cli
+
+/// The program `inspect` compiles inside its copy of a project. `Facts` is derived on every
+/// `@derive(http.Api)` service there, so names, types, mounts and effects come from the compiler.
+/// PKG stands for the package the service is in.
+const PROBE: str = r#"namespace PKG.moskito_probe
+
+@deriver(derive_facts, outputs: ["fn {T}.moskito_facts", "fn {T}.moskito_errors"], attr_owner: std.Json, uses: [http.status_of, PKG.moskito_probe.row, PKG.moskito_probe.unbuilt])
+pub trait Facts {}
+
+@budget(max_steps: 16000000)
+pub fn derive_facts(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let target = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = target.shape else {
+        fail std.meta.Refused { field: "", reason: "moskito inspect expects a service" }
+    }
+    let described = Vec.new<str>()
+    let failures = Vec.new<u64>()
+    let todo = Vec.new<std.meta.Ty>()
+    for op in ops {
+        let mount = ""
+        let effects = "null"
+        for a in op.attrs {
+            let by = s.defs[a.by.id].path.clone()
+            if by == "moskito.effects" {
+                for arg in a.args {
+                    if arg.key != "reads" && arg.key != "writes" {
+                        fail std.meta.Refused { field: op.sig.name.clone(), reason: "@moskito.effects takes `reads` and `writes`" }
+                    }
+                }
+                let reads = words(std.meta.attr_str(a.args, "reads", "")?)
+                let writes = words(std.meta.attr_str(a.args, "writes", "")?)
+                effects = "{\"evidence\":\"declared\",\"reads\":$reads,\"writes\":$writes}"
+            }
+        }
+        let params = Vec.new<str>()
+        for p in op.sig.params {
+            // A mount's cursor, `http.At<Child.Http.Routes>`, names the service it mounts.
+            let cursor = false
+            if p.ty.id < s.types.len() && s.types[p.ty.id] is .Named { def, args } {
+                if s.defs[def.id].path == "http.At" && args.len() == 1 {
+                    mount = type_name(s, args[0], 0).replace(".Http.Routes", "")
+                    cursor = true
+                }
+            }
+            if !cursor {
+                todo.push(p.ty)
+                let name = quoted(p.name)
+                let ty = quoted(type_name(s, p.ty, 0))
+                params.push("{\"name\":$name,\"type\":$ty}")
+            }
+        }
+        if mount.is_empty() { todo.push(op.sig.return_type) }
+        for f in op.sig.fails { if !failures.contains(f.id) { failures.push(f.id) } }
+        let fails = [s.defs[f.id].path.clone() for f in op.sig.fails]
+        let fails_json = list(fails)
+        let name = quoted(op.sig.name)
+        let mounted = quoted(mount)
+        let returns = quoted(type_name(s, op.sig.return_type, 0))
+        let joined = std.text.join(params, ",")
+        described.push("{\"op\":$name,\"mount\":$mounted,\"params\":[$joined],\"returns\":$returns,\"fails\":$fails_json,\"effects\":$effects}")
+    }
+    // Each error value's status, from the project's own `http.Status` impls.
+    let b = std.meta.builder(s)
+    let statuses = quote { "" }
+    for id in failures {
+        let error = std.meta.Def { id }
+        let info = s.defs[id].clone()
+        let group = quoted(info.path)
+        match info.shape {
+            .Enum { variants, .. } => for v in variants {
+                let name = quoted("${info.path}.${v.name}")
+                if v.fields.is_empty() {
+                    let value = std.meta.enum_unit(mut b, error, v.name)
+                    statuses = quote { PKG.moskito_probe.row($statuses, $group, $name, http.status_of($value)) }
+                } else {
+                    statuses = quote { PKG.moskito_probe.unbuilt($statuses, $group, $name) }
+                }
+            },
+            .Struct { fields, .. } if fields.is_empty() => {
+                let value = std.meta.quote_record(mut b, error, [])
+                statuses = quote { PKG.moskito_probe.row($statuses, $group, $group, http.status_of($value)) }
+            },
+            _ => { statuses = quote { PKG.moskito_probe.unbuilt($statuses, $group, $group) } },
+        }
+    }
+    let types = Vec.new<str>()
+    let seen = Vec.new<u64>()
+    let next = 0u64
+    while next < todo.len() {
+        let id = todo[next].id
+        next = next + 1
+        if id >= s.types.len() { continue }
+        match s.types[id] {
+            .Slice { elem } => todo.push(elem),
+            .Array { elem, .. } => todo.push(elem),
+            .View { elem } => todo.push(elem),
+            .Tuple { items } => { for item in items { todo.push(item) } },
+            .Named { def, args } => {
+                for a in args { todo.push(a) }
+                let info = s.defs[def.id].clone()
+                if info.path.starts_with("std.") || info.path.starts_with("http.") || seen.contains(def.id) { continue }
+                seen.push(def.id)
+                // Header attributes such as `rename_all` change the wire names this cannot derive.
+                let exact = true
+                for a in std.meta.def_attrs(s, def) { if a.key != "deny_unknown_fields" { exact = false } }
+                let type_path = quoted(info.path)
+                match info.shape {
+                    .Struct { fields, .. } => {
+                        let out = Vec.new<str>()
+                        for f in fields {
+                            todo.push(f.ty)
+                            let wire = std.meta.attr_str(f.attrs, "rename", "")?
+                            if wire.is_empty() { wire = f.name.clone() }
+                            for a in f.attrs { if a.key == "flatten" || a.key == "raw" { exact = false } }
+                            let optional = std.meta.attr_bool(f.attrs, "default")? || !(f.default is .Required)
+                            if f.ty.id < s.types.len() && s.types[f.ty.id] is .Named { def: of, .. } {
+                                if s.defs[of.id].path == "std.Option" { optional = true }
+                            }
+                            let omit = std.meta.attr_bool(f.attrs, "omit_empty")?
+                            let name = quoted(f.name)
+                            let key = quoted(wire)
+                            let ty = quoted(type_name(s, f.ty, 0))
+                            out.push("{\"name\":$name,\"wire\":$key,\"type\":$ty,\"optional\":$optional,\"omit_empty\":$omit}")
+                        }
+                        let joined = std.text.join(out, ",")
+                        types.push("{\"name\":$type_path,\"kind\":\"struct\",\"exact\":$exact,\"fields\":[$joined],\"variants\":[]}")
+                    },
+                    .Enum { variants, .. } => {
+                        for v in variants {
+                            for f in v.fields { todo.push(f.ty) }
+                            if !v.fields.is_empty() || !v.attrs.is_empty() { exact = false }
+                        }
+                        let names = list([v.name.clone() for v in variants])
+                        types.push("{\"name\":$type_path,\"kind\":\"enum\",\"exact\":$exact,\"fields\":[],\"variants\":$names}")
+                    },
+                    .Refined { refined } => {
+                        todo.push(refined.base)
+                        let base = quoted(type_name(s, refined.base, 0))
+                        let rule = quoted(refined.rule)
+                        types.push("{\"name\":$type_path,\"kind\":\"refined\",\"exact\":true,\"fields\":[],\"variants\":[],\"base\":$base,\"rule\":$rule}")
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    let service = quoted(target.path)
+    let all_ops = std.text.join(described, ",")
+    let all_types = std.text.join(types, ",")
+    let facts = "{\"service\":$service,\"ops\":[$all_ops],\"types\":[$all_types]}"
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    std.meta.items(b, [
+        std.meta.Item.Fn {
+            name: target.name.concat(".moskito_facts"), params: [], return_type: str_ty, needs: [], overflow: .Default,
+            body: quote { $facts },
+        },
+        std.meta.Item.Fn {
+            name: target.name.concat(".moskito_errors"), params: [], return_type: str_ty, needs: [], overflow: .Default,
+            body: statuses,
+        },
+    ])
+}
+
+pub fn row(rows: str, group: str, name: str, status: u16) -> str { "$rows{\"group\":$group,\"name\":$name,\"status\":$status}," }
+
+pub fn unbuilt(rows: str, group: str, name: str) -> str { "$rows{\"group\":$group,\"name\":$name,\"status\":null}," }
+
+fn quoted(text: str) -> str { "\"".concat(text.replace("\\", "\\\\").replace("\"", "\\\"")).concat("\"") }
+
+fn list(items: Vec<str>) -> str { "[".concat(std.text.join([quoted(i) for i in items], ",")).concat("]") }
+
+fn words(text: str) -> str { list(text.split(" ").filter { w => !w.is_empty() }) }
+
+fn type_name(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> str {
+    if depth >= 8 || ty.id >= s.types.len() { return "unknown" }
+    match s.types[ty.id] {
+        .Unit => "()",
+        .Bool => "bool",
+        .Str => "str",
+        .Scalar { kind } => match kind {
+            .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+            .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+            .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool",
+        },
+        .Slice { elem } => "[".concat(type_name(s, elem, depth + 1)).concat("]"),
+        .View { elem } => type_name(s, elem, depth + 1),
+        .Named { def, args } => {
+            let info = s.defs[def.id].clone()
+            let name = if info.path.starts_with("std.") { info.name.clone() } else { info.path.clone() }
+            if args.is_empty() { name } else {
+                let inner = std.text.join([type_name(s, a, depth + 1) for a in args], ", ")
+                "$name<$inner>"
+            }
+        },
+        _ => "unknown",
+    }
+}
+"#
+
+/// The probe's program: the derived facts, and the contract of each served root.
+const PROBE_MAIN: str = r#"namespace PKG.moskito_probe
+
+@derive(std.Json)
+struct Endpoint { operation: str, method: str, path: str, status: u16, summary: str, params: Vec<Wire> }
+
+@derive(std.Json)
+struct Wire { name: str, wire: str, location: str, type_name: str, required: bool }
+
+@derive(std.Json)
+struct Contract { root: str, endpoints: Vec<Endpoint> }
+
+fn contract(root: str, c: http.ApiContract) -> str {
+    std.json.encode(Contract { root: root.clone(), endpoints: [Endpoint {
+        operation: ep.operation.clone(), method: "${ep.method}", path: ep.path.clone(), status: ep.status,
+        summary: ep.summary.clone(),
+        params: [Wire { name: p.name.clone(), wire: p.wire_name.clone(), location: "${p.location}",
+            type_name: p.type_name.clone(), required: p.required } for p in ep.params],
+    } for ep in c.endpoints] })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let facts: Vec<str> = [FACTS]
+        let contracts: Vec<str> = [CONTRACTS]
+        let errors: Vec<str> = [ERRORS]
+        let a = std.text.join(facts, ",")
+        let b = std.text.join(contracts, ",")
+        let c = std.text.join(errors, "")
+        // Each row ends with a comma; the empty object closes the list.
+        std.sys.Stdio.write_out("{\"facts\":[$a],\"contracts\":[$b],\"errors\":[$c{\"group\":\"\",\"name\":\"\",\"status\":null}]}")?
+        0
+    }
+}
+"#

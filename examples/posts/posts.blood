@@ -17,7 +17,7 @@ impl http.Status for Failure {
     fn status(e: Self) -> u16 { match e { .TitleTaken => 409, .Database => 500 } }
 }
 
-@derive(http.Api, moskito.Effects)
+@derive(http.Api)
 service Posts {
     /// Fetch one post.
     @moskito.effects(reads: "posts")

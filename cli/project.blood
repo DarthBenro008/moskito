@@ -4,9 +4,11 @@ const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
-    for file in ["package", "moskito", "effects", "inspect", "serve"] {
+    for file in ["package", "moskito", "serve"] {
         p.add("$name/moskito/$file.blood", read("$root/moskito/$file.blood")?)
     }
+    // The copied source is MIT licensed, so its notice travels with it.
+    p.add("$name/moskito/LICENSE", read("$root/LICENSE")?)
     let lock = read("$root/package.lock")?
     let entries = lock.split("    LockedDep {")
     let selected = "Lock {\n  deps: [\n"

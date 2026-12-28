@@ -1,0 +1,817 @@
+namespace moskito.cli
+
+const INJECT: str = ".moskito_probe.Facts, "
+const PROBE_FILE: str = "moskito_probe.blood"
+const MAIN_FILE: str = "moskito_probe_main.blood"
+
+// What `inspect` prints.
+
+@derive(std.Json)
+struct Data {
+    routes: Vec<Entry> = [],
+    @std.Json(omit_empty) types: Option<Vec<TypeInfo>> = .None,
+    /// `@derive(http.Api)` services that nothing serves or mounts, so their routes are not listed.
+    unserved: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct Entry {
+    id: str = "", method: str = "", path: str = "", status: u16 = 200, summary: str = "",
+    service: str = "", operation: str = "",
+    input: Option<str> = .None, output: Option<str> = .None,
+    /// How the input is sent when it is not JSON: `form` or `rawbody`.
+    @std.Json(omit_empty) encoding: str = "",
+    params: Vec<Input> = [], errors: Vec<ErrorStatus> = [],
+    /// `null` when the operation declares none: unknown, not harmless.
+    effects: Option<Effects> = .None,
+    // Detail only, present when a route or resource is named.
+    @std.Json(omit_empty) source: Option<Location> = .None,
+    @std.Json(omit_empty) handlers: Option<Vec<Location>> = .None,
+    @std.Json(omit_empty) tests: Option<Vec<Location>> = .None,
+}
+
+@derive(std.Json)
+struct Input { name: str, @std.Json(rename: "in") location: str, @std.Json(rename: "type") type_name: str, required: bool }
+
+/// One error value a route can fail with. `status` is `null` when the value cannot be built.
+@derive(std.Json)
+struct ErrorStatus { name: str, status: Option<u16> }
+
+@derive(std.Json)
+struct Effects { evidence: str, reads: Vec<str>, writes: Vec<str> }
+
+/// A definition in the project. `line` is `null` when it could not be verified against the file.
+@derive(std.Json)
+struct Location { name: str, file: str, line: Option<u64> }
+
+@derive(std.Json)
+struct TypeInfo {
+    name: str, kind: str,
+    /// False when `@std.Json` settings this does not model may change the wire shape.
+    exact: bool,
+    fields: Vec<Member>, variants: Vec<str>,
+    /// A `refined` type's base type and rule.
+    @std.Json(omit_empty) base: str = "", @std.Json(omit_empty) rule: str = "",
+}
+
+@derive(std.Json)
+struct Member { name: str, wire: str, @std.Json(rename: "type") type_name: str, optional: bool, omit_empty: bool }
+
+// What the compiler and the probe report.
+
+@derive(std.Json)
+struct Reflection { facts: Vec<Facts>, contracts: Vec<Table>, errors: Vec<ErrorRow> }
+
+@derive(std.Json)
+struct ErrorRow { group: str, name: str, status: Option<u16> }
+
+@derive(std.Json)
+struct Facts { service: str, ops: Vec<FactOp>, types: Vec<TypeInfo> }
+
+@derive(std.Json)
+struct FactOp { op: str, mount: str, params: Vec<Named>, returns: str, fails: Vec<str>, effects: Option<Effects> }
+
+@derive(std.Json)
+struct Named { name: str, @std.Json(rename: "type") type_name: str }
+
+@derive(std.Json)
+struct Table { root: str, endpoints: Vec<Row> }
+
+@derive(std.Json)
+struct Row { operation: str, method: str, path: str, status: u16, summary: str, params: Vec<Wire> }
+
+@derive(std.Json)
+struct Wire { name: str, wire: str, location: str, type_name: str, required: bool }
+
+@derive(std.Json)
+struct Index { sigs: Vec<Sig> }
+
+@derive(std.Json)
+struct Sig { name: str, file: str, kind: str, sig: str }
+
+@derive(std.Json)
+struct Callers { items: Vec<CallersOf> }
+
+@derive(std.Json)
+struct CallersOf { target: str, callers: Vec<Caller> }
+
+@derive(std.Json)
+struct Caller { name: str, kind: str, file: str, line: u64 }
+
+@derive(std.Json)
+struct Shown { items: Vec<Source> }
+
+@derive(std.Json)
+struct Source { name: str, file: str, text: str }
+
+struct Service { name: str, file: str, package: str, dir: str }
+
+@derive(std.Json)
+struct Layer { name: str, service: str }
+
+/// Everything the compiler knows about a project's HTTP surface: the input for `inspect` and any
+/// later command that describes or calls the application. Unfiltered, without source locations.
+@derive(std.Json)
+struct Application {
+    routes: Vec<Entry>, types: Vec<TypeInfo>, unserved: Vec<str>,
+    /// For [[locate]]: the layers implementing each service, and who uses them.
+    layers: Vec<Layer>, callers: Vec<CallersOf>,
+}
+
+@derive(std.Json)
+struct Cached { key: u64, app: Application }
+
+/// The project around the current directory: its root, the copy the compiler works on, the part
+/// being inspected and a hash of everything that can change the answer.
+struct Project { root: str, shadow: str, scope: str, services: Vec<Service>, key: u64 }
+
+/// Bounds on the compiler and on the reflection program.
+const COMPILE_NS: u64 = 600000000000
+const PROBE_NS: u64 = 60000000000
+struct Failure { code: str, message: str }
+
+// The command.
+
+fn run_inspect(args: Vec<str>) -> Data needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    if args.len() > 2 || args.any({ w => w.starts_with("-") }) { fail Usage { message: "Use moskito inspect [<route id or resource>] [--json]" } }
+    let filter = args.get_cloned(1) ?? ""
+    let (project, app) = application()?
+    let data = Data { unserved: app.unserved.clone() }
+    if filter.is_empty() {
+        data.routes = app.routes.clone()
+        return data
+    }
+    let chosen = [e.clone() for e in app.routes if e.id == filter]
+    if chosen.is_empty() { chosen = [e.clone() for e in app.routes if e.id.starts_with(filter.concat("."))] }
+    if chosen.is_empty() {
+        let near = close_matches(filter, [e.id.clone() for e in app.routes])
+        let hint = if near.is_empty() { "Run moskito inspect to list routes." } else { "Did you mean ".concat(std.text.join(near, ", ")).concat("?") }
+        fail Failure { code: "not_found", message: "No route or resource '$filter'. $hint" }
+    }
+    locate(project, mut chosen, app)?
+    data.types = .Some(referenced(chosen, app.types))
+    data.routes = chosen
+    data
+}
+
+/// Holds the copy of one project for one compiler step, so two commands never run in it at once.
+/// Nothing long-running may hold it.
+fn hold(shadow: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$shadow.lock", .ReadWriteCreate)?
+    errdefer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.lock(fd, .Exclusive)?
+    fd
+}
+
+/// Reads the application at the current directory. An unchanged project answers from the last
+/// result without running the compiler.
+fn application() -> (Project, Application) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    let here = std.sys.Fs.resolve(".")?
+    let root = workspace(here)?
+    let scope = if here == root { "" } else { here[root.len() + 1..here.len()].concat("/") }
+    let base = cache_dir()?
+    std.sys.Fs.make_dir_all(base)?
+    let id = std.hash.fnv1a(root)
+    let shadow = "$base/$id"
+    let lock = hold(shadow)?
+    defer std.sys.Fs.close(move lock) ?? ()
+
+    let hash = std.hash.Fnv64.new()
+    // The answer also depends on this executable, the compiler and the directory asked from.
+    std.hash.Fnv64.update(mut hash, std.sys.Fs.read(std.sys.Process.self_path()?)?)
+    std.hash.Fnv64.update(mut hash, said(blood(root, ["--version"])?))
+    std.hash.Fnv64.update(mut hash, scope)
+    let services = mirror(root, shadow, scope, mut hash)?
+    let project = Project { root: root.clone(), shadow: shadow.clone(), scope: scope.clone(), services, key: std.hash.Fnv64.finish(hash) }
+
+    let saved = "$shadow.facts"
+    if std.sys.Fs.exists(saved)? {
+        // An unreadable result is simply computed again.
+        if (try std.json.decode<Cached>(read(saved)?)) is .Ok(last) {
+            if last.key == project.key { return (move project, last.app.clone()) }
+        }
+    }
+    let app = compile(project)?
+    std.sys.Fs.write_atomic(saved, std.json.encode(Cached { key: project.key, app: app.clone() }))?
+    (move project, app)
+}
+
+fn compile(project: Project) -> Application needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    let shadow = project.shadow.clone()
+    let scope = project.scope.clone()
+    if !std.sys.Fs.exists("$shadow/.checked")? {
+        std.sys.Stdio.eprintln("moskito: first inspection of this project compiles all of it")
+    }
+    let check = blood(shadow, ["check"])?
+    if check.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(check)) }
+    }
+    std.sys.write_text("$shadow/.checked", "")?
+
+    // Services and layers, as the compiler sees them.
+    let files = [f.clone() for f in blood_files(shadow, "")? if f.starts_with(scope) && !f.ends_with(PROBE_FILE)]
+    let map_args: Vec<str> = ["map", "--sig", "--json", "--limit", "1000000"]
+    for f in files { map_args.push(f.clone()) }
+    let map = std.json.decode<Index>(query(shadow, map_args)?)?
+    let apis = [s.clone() for s in project.services if map.sigs.any({ m => m.kind == "impl" && m.sig == "impl http.Api for ${s.name}" })]
+    // Never leave a service's routes out without saying so.
+    for m in map.sigs {
+        if m.kind == "impl" && m.file.starts_with(scope) && !m.file.starts_with(".") && m.sig.starts_with("impl http.Api for ") && !apis.any({ s => m.sig.ends_with(" ".concat(s.name)) }) {
+            fail Failure { code: "unsupported", message: "Cannot reflect the service in ${m.file} (${m.sig}). Write its `@derive(http.Api)` and `service` lines on their own." }
+        }
+    }
+    if apis.is_empty() {
+        fail Refusal { message: "No @derive(http.Api) service here. Routes registered by hand cannot be inspected." }
+    }
+    let layers = Vec.new<Layer>()
+    for m in map.sigs {
+        if m.kind == "layer" && m.file.starts_with(scope) && implemented(m.sig, apis) is .Some(service) {
+            layers.push(Layer { name: m.name.clone(), service })
+        }
+    }
+
+    // Who serves each service, and which tests install it.
+    let symbols = Vec.new<str>()
+    for s in apis {
+        symbols.push("${s.name}.Http.App")
+        symbols.push("${s.name}.Http.handle")
+        symbols.push("${s.name}.Http.Routes.register")
+    }
+    for l in layers { symbols.push(l.name.clone()) }
+    let callers = callers_of(shadow, symbols)?
+
+    let facts = probe(project, apis)?
+    let mounted = Vec.new<str>()
+    for f in facts.facts { for op in f.ops { if !op.mount.is_empty() { mounted.push(op.mount.clone()) } } }
+    let roots = Vec.new<str>()
+    for s in apis {
+        let app = served(callers, "${s.name}.Http.App")
+        let direct = served(callers, "${s.name}.Http.handle") || served(callers, "${s.name}.Http.Routes.register")
+        if app || (direct && !mounted.contains(s.name)) { roots.push(s.name.clone()) }
+    }
+    if roots.is_empty() {
+        fail Refusal { message: "No served @derive(http.Api) service here: nothing outside tests provides `.Http.App` or calls `.Http.handle`." }
+    }
+    roots.sort()
+
+    let routes = Vec.new<Entry>()
+    let reached = Vec.new<str>()
+    for name in roots {
+        let found = walk(facts.facts, name, "", [], mut reached)?
+        let table = [t.clone() for t in facts.contracts if t.root == name]
+        if table.len() != 1 || table[0].endpoints.len() != found.len() { fail mismatch(name) }
+        for i in 0..found.len() {
+            let entry = found[i].clone()
+            complete(mut entry, table[0].endpoints[i])?
+            entry.errors = statuses(entry.errors, facts.errors)
+            routes.push(entry)
+        }
+    }
+    disambiguate(mut routes)
+    let types = Vec.new<TypeInfo>()
+    for f in facts.facts { for t in f.types { if !types.any({ x => x.name == t.name }) { types.push(t.clone()) } } }
+    let unserved = [s.name.clone() for s in apis if !reached.contains(s.name)]
+    unserved.sort()
+    Application { routes, types, unserved, layers, callers }
+}
+
+/// One row per value of each error type in `groups`, which [[walk]] names by type alone.
+fn statuses(groups: Vec<ErrorStatus>, rows: Vec<ErrorRow>) -> Vec<ErrorStatus> {
+    let out = Vec.new<ErrorStatus>()
+    for g in groups {
+        let found = false
+        for r in rows {
+            if r.group == g.name && !out.any({ e => e.name == r.name }) { out.push(ErrorStatus { name: r.name.clone(), status: r.status }) }
+            if r.group == g.name { found = true }
+        }
+        if !found { out.push(g.clone()) }
+    }
+    out
+}
+
+fn mismatch(root: str) -> Failure {
+    Failure { code: "unsupported", message: "Cannot match $root's routes to its services. A hand-written route table may be mounted there." }
+}
+
+// Finding and copying the project.
+
+/// The nearest directory at or above `here` with `workspace.blood`, else `here` if it is a package.
+fn workspace(here: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let dir = here.clone()
+    while !dir.is_empty() {
+        if std.sys.Fs.exists("$dir/workspace.blood")? { return dir }
+        dir = parent(dir)
+    }
+    if std.sys.Fs.exists("$here/package.blood")? { return here.clone() }
+    fail Refusal { message: "Run inside a Blood project: no workspace.blood or package.blood found." }
+}
+
+fn parent(path: str) -> str {
+    let parts = path.split("/")
+    let _ = parts.pop() ?? ""
+    std.text.join(parts, "/")
+}
+
+fn cache_dir() -> str needs { std.sys.Env } fails { Refusal } {
+    if std.sys.Env.var("MOSKITO_CACHE") is .Some(dir) { return "$dir/inspect" }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) { return "$dir/moskito/inspect" }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Refusal { message: "Set HOME or MOSKITO_CACHE." } }
+    "$home/.cache/moskito/inspect"
+}
+
+/// Every file under `root/rel`, skipping hidden entries, databases and nested workspaces.
+fn tree(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if rel.is_empty() { root.clone() } else { "$root/$rel" })? {
+        if e.name.starts_with(".") || e.name.contains(".db") { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            if !std.sys.Fs.exists("$root/$path/workspace.blood")? { tree(root, path, mut out)? }
+        } else if std.sys.Fs.stat("$root/$path")?.len <= 4000000 && std.sys.Fs.stat("$root/$path")?.kind is .File {
+            out.push(path)
+        }
+    }
+}
+
+fn blood_files(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = Vec.new<str>()
+    tree(root, rel, mut all)?
+    let out = [p.clone() for p in all if p.ends_with(".blood")]
+    out.sort()
+    out
+}
+
+/// Makes `shadow` an exact copy of `root`, with `Facts` derived on each API service below
+/// `scope`. The project itself is never written.
+fn mirror(root: str, shadow: str, scope: str, mut hash: std.hash.Fnv64) -> Vec<Service> needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let files = Vec.new<str>()
+    tree(root, "", mut files)?
+    let services = Vec.new<Service>()
+    let probes = Vec.new<str>()
+    std.sys.Fs.make_dir_all(shadow)?
+    for path in files {
+        let bytes = std.sys.Fs.read("$root/$path")?
+        std.hash.Fnv64.update(mut hash, "\n$path ${bytes.len()}\n")
+        std.hash.Fnv64.update(mut hash, bytes)
+        if path.ends_with(".blood") && path.starts_with(scope) {
+            let text = std.text.from_utf8_slice(bytes) ?? fail Refusal { message: "$path is not UTF-8." }
+            if text.contains("@derive(") && text.contains("http.Api") {
+                let (package, dir) = package_of(root, path)?
+                let (marked, names) = mark(text, package)
+                if !names.is_empty() {
+                    bytes = std.bytes.of_str(marked)
+                    for n in names { services.push(Service { name: n.clone(), file: path.clone(), package: package.clone(), dir: dir.clone() }) }
+                    let probe = "$dir$PROBE_FILE"
+                    if !probes.contains(probe) {
+                        put("$shadow/$probe", std.bytes.of_str(PROBE.replace("PKG", package)))?
+                        probes.push(probe)
+                    }
+                }
+            }
+        }
+        put("$shadow/$path", bytes)?
+    }
+    let old = Vec.new<str>()
+    tree(shadow, "", mut old)?
+    for path in old {
+        if !files.contains(path) && !probes.contains(path) { std.sys.Fs.remove("$shadow/$path")? }
+    }
+    services
+}
+
+/// Writes only what changed, so the compiler's cache for the copy stays warm.
+fn put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && std.sys.Fs.read(path)? == bytes { return }
+    std.sys.Fs.make_dir_all(parent(path))?
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// The name of the package holding `path`, and that package's directory with a trailing `/`.
+fn package_of(root: str, path: str) -> (str, str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let dir = parent(path)
+    while true {
+        let prefix = if dir.is_empty() { "" } else { "$dir/" }
+        if std.sys.Fs.exists("$root/${prefix}package.blood")? {
+            let parts = read("$root/${prefix}package.blood")?.split("name:")
+            let name = if parts.len() > 1 { parts[1].split("\"").get_cloned(1) ?? "" } else { "" }
+            if name.is_empty() { fail Refusal { message: "Cannot read the package name in ${prefix}package.blood." } }
+            return (name, prefix)
+        }
+        if dir.is_empty() { break }
+        dir = parent(dir)
+    }
+    fail Refusal { message: "No package.blood above $path." }
+}
+
+/// Adds the probe's derive to every `@derive(.. http.Api ..)` service of one file, on the same
+/// line so that line numbers hold, and returns the services' full names.
+fn mark(text: str, package: str) -> (str, Vec<str>) {
+    let names = Vec.new<str>()
+    let parts = text.split("@derive(")
+    let out = parts[0].clone()
+    let space = package.clone()
+    for line in text.lines() {
+        if line.starts_with("namespace ") { space = line.replace("namespace ", "").replace(";", "").trim().clone(); break }
+    }
+    for i in 1..parts.len() {
+        out.push("@derive(")
+        let list = parts[i].split(")")[0].clone()
+        let before = out.split("\n")
+        if list.contains("http.Api") && !before[before.len() - 1].replace("@derive(", "").contains("//") {
+            if service_name(parts[i]) is .Some(name) {
+                out.push(package.concat(INJECT))
+                names.push("$space.$name")
+            }
+        }
+        out.push(parts[i])
+    }
+    (out, names)
+}
+
+/// The service declared first in `text`, skipping comments and attributes above it.
+fn service_name(text: str) -> Option<str> {
+    for line in text.lines() {
+        let code = line.trim()
+        if code.starts_with("service ") || code.starts_with("pub service ") {
+            return .Some(code.replace("pub ", "").replace("service ", "").split("{")[0].split("<")[0].trim().clone())
+        }
+    }
+    .None
+}
+
+// Asking the compiler.
+
+fn blood(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    run_in(dir, "blood", args, COMPILE_NS)?
+}
+
+fn run_in(dir: str, program: str, args: Vec<str>, limit: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, limit)
+    std.sys.Process.run_status(cmd)?
+}
+
+fn said(out: std.sys.Output) -> str { out.stdout.concat(out.stderr).trim() }
+
+fn query(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let out = blood(dir, args)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) && !out.stdout.starts_with("{") {
+        fail Failure { code: "internal", message: "blood ${args[0]} failed.\n".concat(said(out)) }
+    }
+    out.stdout.clone()
+}
+
+/// The service a layer's signature says it implements, if it is one of `apis`.
+fn implemented(sig: str, apis: Vec<Service>) -> Option<str> {
+    let head = sig.split(" needs ")[0].split(" fails ")[0].clone()
+    let parts = head.split(": ")
+    let target = parts[parts.len() - 1].trim()
+    for s in apis {
+        if s.name == target || s.name.ends_with(".".concat(target)) { return .Some(s.name.clone()) }
+    }
+    .None
+}
+
+/// Callers of each symbol, following helper functions in test files up to their tests.
+fn callers_of(dir: str, symbols: Vec<str>) -> Vec<CallersOf> needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let found = ask_callers(dir, symbols)?
+    for _ in 0..4 {
+        let helpers = Vec.new<str>()
+        for of in found {
+            for c in of.callers {
+                if c.kind == "fn" && c.file.ends_with("_tests.blood") && !helpers.contains(c.name) && !of.callers.any({ x => x.kind == "test" }) {
+                    helpers.push(c.name.clone())
+                }
+            }
+        }
+        if helpers.is_empty() { break }
+        let above = ask_callers(dir, helpers)?
+        let grew = false
+        for i in 0..found.len() {
+            let callers = found[i].callers.clone()
+            for c in found[i].callers {
+                for a in above {
+                    if a.target != c.name { continue }
+                    for t in a.callers {
+                        if !callers.any({ x => x.name == t.name }) { callers.push(t.clone()); grew = true }
+                    }
+                }
+            }
+            found[i] = CallersOf { target: found[i].target.clone(), callers }
+        }
+        if !grew { break }
+    }
+    found
+}
+
+fn ask_callers(dir: str, symbols: Vec<str>) -> Vec<CallersOf> needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let args: Vec<str> = ["show", "--callers", "--json"]
+    for s in symbols { args.push(s.clone()) }
+    // One symbol gets a different document; ask for it twice.
+    if symbols.len() == 1 { args.push(symbols[0].clone()) }
+    std.json.decode<Callers>(query(dir, args)?)?.items
+}
+
+/// Whether code outside tests uses `symbol`. Derived code (line 0) does not count.
+fn served(callers: Vec<CallersOf>, symbol: str) -> bool {
+    callers.any({ of => of.target == symbol && of.callers.any({ c => c.kind != "test" && c.line != 0 && !c.file.ends_with("_tests.blood") }) })
+}
+
+/// Compiles `program`, a `main` in namespace `<package>.moskito_probe`, inside the copy, then runs
+/// it with the project as its working directory. This is how the CLI reaches the application.
+fn reach(project: Project, at: Service, program: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let shadow = project.shadow.clone()
+    let package = at.package.clone()
+    let main = "$shadow/${at.dir}$MAIN_FILE"
+    std.sys.write_text(main, program)?
+    let binary = "$shadow.probe"
+    let built = blood(shadow, ["build", "--dev", "$package.moskito_probe.main", "-o", binary.clone()])?
+    std.sys.Fs.remove(main)?
+    if built.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Failure { code: "unsupported", message: "Cannot reflect this project's services.\n".concat(said(built)) }
+    }
+    run_in(project.root, binary, [], PROBE_NS)?
+}
+
+fn probe(project: Project, apis: Vec<Service>) -> Reflection needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let all = Reflection { facts: [], contracts: [], errors: [] }
+    let packages = Vec.new<str>()
+    for s in apis { if !packages.contains(s.package) { packages.push(s.package.clone()) } }
+    for package in packages {
+        let mine = [s.clone() for s in apis if s.package == package]
+        let facts = std.text.join(["${s.name}.moskito_facts()" for s in mine], ", ")
+        let errors = std.text.join(["${s.name}.moskito_errors()" for s in mine], ", ")
+        let contracts = std.text.join(["contract(\"${s.name}\", ${s.name}.Http.contract())" for s in mine], ", ")
+        let program = PROBE_MAIN.replace("PKG", package).replace("FACTS", facts).replace("CONTRACTS", contracts).replace("ERRORS", errors)
+        let out = reach(project, mine[0], program)?
+        if out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail Failure { code: "internal", message: "The reflection program failed.\n".concat(said(out)) }
+        }
+        let part = std.json.decode<Reflection>(out.stdout)?
+        for f in part.facts { all.facts.push(f.clone()) }
+        for c in part.contracts { all.contracts.push(c.clone()) }
+        for e in part.errors { all.errors.push(e.clone()) }
+    }
+    all
+}
+
+// Joining contracts with facts.
+
+/// The operations below `service` in the order its contract lists their endpoints. `chain` names
+/// the mounts above it and `captures` the path parameters their paths bind.
+fn walk(facts: Vec<Facts>, service: str, chain: str, captures: Vec<Input>, mut reached: Vec<str>) -> Vec<Entry> fails { Failure } {
+    let found = [f.clone() for f in facts if f.service == service]
+    if found.len() != 1 || chain.split(".").len() > 16 { fail mismatch(service) }
+    if !reached.contains(service) { reached.push(service.clone()) }
+    let out = Vec.new<Entry>()
+    for op in found[0].ops {
+        if !op.mount.is_empty() {
+            let inner = captures.clone()
+            for p in op.params { inner.push(Input { name: p.name.clone(), location: "path", type_name: p.type_name.clone(), required: true }) }
+            let next = if chain.is_empty() { op.op.clone() } else { "$chain.${op.op}" }
+            for e in walk(facts, op.mount, next, inner, mut reached)? { out.push(e.clone()) }
+            continue
+        }
+        let parts = service.split(".")
+        let prefix = if chain.is_empty() { std.text.ascii_lower_str(parts[parts.len() - 1]) } else { "$chain" }
+        // Until `complete`, `params` holds the mounts' captures and then the operation's own.
+        let params = captures.clone()
+        for p in op.params { params.push(Input { name: p.name.clone(), location: "own", type_name: p.type_name.clone(), required: true }) }
+        out.push(Entry {
+            id: "$prefix.${op.op}", service: service.clone(), operation: op.op.clone(), params,
+            output: if op.returns == "()" { .None } else { .Some(op.returns.clone()) },
+            errors: [ErrorStatus { name: f.clone(), status: .None } for f in op.fails], effects: op.effects.clone(),
+        })
+    }
+    out
+}
+
+/// Takes method, path, status and wire parameters from the contract, and full types from `entry`.
+fn complete(mut entry: Entry, row: Row) fails { Failure } {
+    if entry.operation != row.operation { fail mismatch(entry.service) }
+    entry.method = std.text.ascii_upper_str(last(row.method))
+    entry.path = row.path.clone()
+    entry.status = row.status
+    entry.summary = row.summary.clone()
+    let params = [p.clone() for p in entry.params if p.location == "path" && !row.params.any({ w => w.name == p.name })]
+    for w in row.params {
+        let type_name = w.type_name.clone()
+        for p in entry.params { if p.location == "own" && p.name == w.name { type_name = p.type_name.clone() } }
+        let location = std.text.ascii_lower_str(last(w.location))
+        if location == "body" || location == "form" || location == "rawbody" {
+            entry.input = .Some(type_name)
+            if location != "body" { entry.encoding = location }
+        } else {
+            params.push(Input { name: w.wire.clone(), location, type_name, required: w.required })
+        }
+    }
+    entry.params = params
+}
+
+/// `Get` from the derived `Show` text `Method.Get`.
+fn last(shown: str) -> str {
+    let parts = shown.split(".")
+    parts.pop() ?? ""
+}
+
+/// Two services with one short name, or one served twice, get their full name in front.
+fn disambiguate(mut entries: Vec<Entry>) {
+    let ids = [e.id.clone() for e in entries]
+    for i in 0..entries.len() {
+        if ids.filter({ x => x == ids[i] }).len() > 1 {
+            let e = entries[i].clone()
+            e.id = "${e.service}.${e.operation}@${e.path}"
+            entries[i] = e
+        }
+    }
+}
+
+fn close_matches(wanted: str, ids: Vec<str>) -> Vec<str> {
+    let names = ids.clone()
+    for id in ids {
+        let resource = id.split(".")[0].clone()
+        if !names.contains(resource) { names.push(resource) }
+    }
+    let near = [n.clone() for n in names if distance(wanted, n) <= 2 || n.contains(wanted)]
+    near.slice(0, std.num.min(near.len(), 5))
+}
+
+fn distance(a: str, b: str) -> u64 {
+    let row = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let replace = diagonal + if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 }
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(replace, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+// Detail: types, source lines and tests.
+
+fn referenced(entries: Vec<Entry>, types: Vec<TypeInfo>) -> Vec<TypeInfo> {
+    let queue = Vec.new<str>()
+    for e in entries {
+        if e.input is .Some(t) { queue.push(t.clone()) }
+        if e.output is .Some(t) { queue.push(t.clone()) }
+        for p in e.params { queue.push(p.type_name.clone()) }
+    }
+    let out = Vec.new<TypeInfo>()
+    let next = 0u64
+    while next < queue.len() {
+        let names = queue[next].replace("<", " ").replace(">", " ").replace("[", " ").replace("]", " ").replace(",", " ").split(" ")
+        next = next + 1
+        for t in types {
+            if names.contains(t.name) && !out.any({ x => x.name == t.name }) {
+                out.push(t.clone())
+                for f in t.fields { queue.push(f.type_name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Adds where each route is declared and handled, and the tests that install its handlers.
+fn locate(project: Project, mut entries: Vec<Entry>, app: Application) needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let symbols = Vec.new<str>()
+    for e in entries { if !symbols.contains(e.service) { symbols.push(e.service.clone()) } }
+    for l in app.layers { if symbols.contains(l.service) && !symbols.contains(l.name) { symbols.push(l.name.clone()) } }
+    let args: Vec<str> = ["show", "--json"]
+    for s in symbols { args.push(s.clone()) }
+    if symbols.len() == 1 { args.push(symbols[0].clone()) }
+    let lock = hold(project.shadow)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    let sources = std.json.decode<Shown>(query(project.shadow, args)?)?.items
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let handlers = Vec.new<Location>()
+        let tests = Vec.new<Location>()
+        let installs: Vec<str> = ["${e.service}.Http.App"]
+        for s in sources {
+            if s.name == e.service { e.source = .Some(declaration(project.root, s, e.operation)?) }
+        }
+        for l in app.layers {
+            if l.service != e.service { continue }
+            installs.push(l.name.clone())
+            for s in sources {
+                if s.name != l.name || s.file.ends_with("_tests.blood") { continue }
+                let at = declaration(project.root, s, e.operation)?
+                handlers.push(Location { name: l.name.clone(), file: at.file.clone(), line: at.line })
+            }
+        }
+        for of in app.callers {
+            if !installs.contains(of.target) { continue }
+            for c in of.callers {
+                if c.kind == "test" && !tests.any({ t => t.name == c.name }) {
+                    tests.push(Location { name: c.name.clone(), file: c.file.clone(), line: .Some(c.line) })
+                }
+            }
+        }
+        e.handlers = .Some(handlers)
+        e.tests = .Some(tests)
+        entries[i] = e
+    }
+}
+
+/// The line declaring `fn operation` in `shown`, claimed only if `shown` occurs exactly once in
+/// the project's own file.
+fn declaration(root: str, shown: Source, operation: str) -> Location needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = Location { name: shown.name.clone(), file: shown.file.clone(), line: .None }
+    // The first line is the namespace, and the copy carries the probe's derive.
+    let lines = shown.text.split("\n")
+    let body = std.text.join(lines.slice(1, lines.len()), "\n").trim()
+    let parts = shown.name.split(".")
+    body = body.replace(parts[0].concat(INJECT), "")
+    let text = std.sys.Fs.read("$root/${shown.file}")?
+    let halves = (std.text.from_utf8_slice(text) ?? "").split(body)
+    if body.is_empty() || halves.len() != 2 { return at }
+    let line = halves[0].split("\n").len()
+    for l in body.split("\n") {
+        if l.contains("fn $operation(") || l.contains("fn $operation<") {
+            return Location { name: at.name.clone(), file: at.file.clone(), line: .Some(line) }
+        }
+        line = line + 1
+    }
+    at
+}
+
+// Human output.
+
+fn render(data: Data) -> str {
+    let out = ""
+    if data.types is .Some(types) {
+        for e in data.routes {
+            out.push("${e.id}  ${e.method} ${e.path}  ${e.status}\n")
+            if !e.summary.is_empty() { out.push("  ${e.summary}\n") }
+            for p in e.params { out.push("  param   ${p.name}: ${p.type_name} (${p.location}${if p.required { "" } else { ", optional" }})\n") }
+            out.push("  input   ${e.input ?? "none"}\n  output  ${e.output ?? "none"}\n")
+            out.push("  errors  ${if e.errors.is_empty() { "none declared" } else { std.text.join([failure(x) for x in e.errors], ", ") }}\n")
+            out.push("  effects ${effects(e)}\n")
+            if e.source is .Some(at) { out.push("  source  ${place(at)}\n") }
+            if e.handlers is .Some(all) { for at in all { out.push("  handler ${at.name} ${place(at)}\n") } }
+            if e.tests is .Some(all) {
+                if all.is_empty() { out.push("  tests   none found that install this service\n") }
+                for at in all { out.push("  test    ${at.name} ${place(at)}\n") }
+            }
+        }
+        for t in types {
+            let note = if t.kind == "refined" { " = ${t.base} where ${t.rule}" } else if t.exact { "" } else { " (wire shape not fully known: @std.Json settings)" }
+            out.push("${t.kind} ${t.name}$note\n")
+            for f in t.fields {
+                let renamed = if f.wire == f.name { "" } else { " as \"${f.wire}\"" }
+                out.push("  ${f.name}: ${f.type_name}$renamed${if f.optional { " (optional)" } else { "" }}${if f.omit_empty { " (omitted when empty)" } else { "" }}\n")
+            }
+            for v in t.variants { out.push("  $v\n") }
+        }
+        out.push("Tests listed install the service; whether each calls the route is not checked.\n")
+    } else {
+        let rows: Vec<Vec<str>> = [["METHOD", "PATH", "ID", "INPUT", "OUTPUT", "ERRORS", "EFFECTS"]]
+        for e in data.routes {
+            let input = ["${p.name}${if p.required { "" } else { "?" }}:${p.type_name}" for p in e.params]
+            if e.input is .Some(body) { input.push(body.clone()) }
+            let output = e.output.clone() ?? "-"
+            rows.push([e.method.clone(), e.path.clone(), e.id.clone(), dash(std.text.join(input, " ")),
+                output, dash(std.text.join([failure(x) for x in e.errors], " ")), effects(e)])
+        }
+        out = table(rows)
+    }
+    for s in data.unserved { out.push("not served: $s\n") }
+    out
+}
+
+fn failure(e: ErrorStatus) -> str {
+    if e.status is .Some(code) { "${e.name}($code)" } else { "${e.name}(?)" }
+}
+
+fn dash(text: str) -> str { if text.is_empty() { "-" } else { text.clone() } }
+
+fn place(at: Location) -> str {
+    if at.line is .Some(n) { "${at.file}:$n" } else { "${at.file} (line unknown)" }
+}
+
+fn effects(e: Entry) -> str {
+    let .Some(f) = e.effects else { return "unknown" }
+    let parts = Vec.new<str>()
+    if !f.reads.is_empty() { parts.push("reads ".concat(std.text.join(f.reads, ","))) }
+    if !f.writes.is_empty() { parts.push("writes ".concat(std.text.join(f.writes, ","))) }
+    if parts.is_empty() { parts.push("nothing") }
+    "${std.text.join(parts, "; ")} (${f.evidence})"
+}
+
+fn table(rows: Vec<Vec<str>>) -> str {
+    let widths = [0u64 for _ in rows[0]]
+    for r in rows { for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].len()) } }
+    let out = ""
+    for r in rows {
+        for i in 0..r.len() {
+            out.push(r[i])
+            if i + 1 < r.len() { for _ in r[i].len()..widths[i] + 2 { out.push(" ") } }
+        }
+        out.push("\n")
+    }
+    out
+}

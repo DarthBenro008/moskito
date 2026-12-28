@@ -8,7 +8,8 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 
 | Package | What it adds |
 | --- | --- |
-| [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, route and effect inspection |
+| [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, declared effects |
+| [`moskito.web`](web/web.blood) | Request IDs, one JSON log line per request, CORS, security headers, server errors that keep their cause out of the response |
 | [`moskito.db`](db/db.blood) | Migrations that are safe when replicas start together, portable generated keys |
 | [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
 | [`moskito.net`](net/README.md) | Experimental HTTP/1.1 server with its own io_uring engine, for handlers that never block ([measurements](net/BENCHMARK.md)) |
@@ -24,7 +25,7 @@ Install [Blood](https://github.com/anomalyco/blood#get-started) and Clang, then 
 
 ```sh
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
-blood run posts.main -- inspect     # routes, inputs, errors and declared effects as JSON
+(cd examples/posts && moskito inspect)  # routes, types, errors and effects
 examples/posts/smoke.sh             # live create, restart and read back
 python3 net/live.py                 # live server suite: limits, slow clients, refused requests
 examples/jobs/smoke.sh              # live background jobs, overload and shutdown

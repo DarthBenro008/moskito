@@ -1,0 +1,110 @@
+namespace moskito.cli
+
+test "the probe derive is added to API services only, on the same line" {
+    let text = "namespace app.admin\n\n// @derive(http.Api) in a comment\n@derive(std.Json)\nstruct A {}\n\n@derive(http.Api, moskito.Effects)\n/// A service for admins {\n@http.Api(prefix: \"/a\")\npub service Admin {\n}\n"
+    let (marked, names) = mark(text, "app")
+    assert names == ["app.admin.Admin"]
+    assert marked == text.replace("@derive(http.Api, moskito", "@derive(app.moskito_probe.Facts, http.Api, moskito")
+    assert marked.lines().len() == text.lines().len()
+}
+
+fn op(name: str, mount: str, params: Vec<Named>) -> FactOp {
+    FactOp { op: name.clone(), mount: mount.clone(), params: params.clone(), returns: "str", fails: [], effects: .None }
+}
+
+fn facts() -> Vec<Facts> {
+    [
+        Facts { service: "app.Root", ops: [op("health", "", []), op("teams", "app.Team", [Named { name: "team", type_name: "u32" }])], types: [] },
+        Facts { service: "app.Team", ops: [op("notes", "app.Notes", [])], types: [] },
+        Facts { service: "app.Notes", ops: [op("get", "", [Named { name: "note", type_name: "u64" }])], types: [] },
+    ]
+}
+
+test "ids follow the mounts, and captures in mount paths keep their types" {
+    let reached = Vec.new<str>()
+    let found = walk(facts(), "app.Root", "", [], mut reached)?
+    assert [e.id.clone() for e in found] == ["root.health", "teams.notes.get"]
+    assert reached == ["app.Root", "app.Team", "app.Notes"]
+
+    let route = found[1].clone()
+    complete(mut route, Row { operation: "get", method: "Method.Get", path: "/teams/{team}/notes/{note}", status: 200, summary: "",
+        params: [Wire { name: "note", wire: "note", location: "ParamIn.Path", type_name: "u64", required: true }] })?
+    assert route.method == "GET" && route.path == "/teams/{team}/notes/{note}"
+    assert ["${p.name}:${p.type_name}" for p in route.params] == ["team:u32", "note:u64"]
+    assert route.effects is .None
+}
+
+test "a contract that does not line up with the services is refused" {
+    let entry = Entry { operation: "get", service: "app.Notes" }
+    let row = Row { operation: "remove", method: "Method.Delete", path: "/", status: 204, summary: "", params: [] }
+    assert (try complete(mut entry, row)).is_err()
+    let reached = Vec.new<str>()
+    assert (try walk(facts(), "app.Gone", "", [], mut reached)).is_err()
+}
+
+test "body parameters become the input, with the full type name" {
+    let entry = Entry { operation: "create", service: "app.Posts", params: [Input { name: "input", location: "own", type_name: "app.Posts.Input", required: true }] }
+    complete(mut entry, Row { operation: "create", method: "Method.Post", path: "/posts", status: 201, summary: "",
+        params: [Wire { name: "input", wire: "input", location: "ParamIn.Body", type_name: "Input", required: true }] })?
+    assert entry.input == .Some("app.Posts.Input") && entry.params.is_empty()
+}
+
+test "unknown routes suggest close names" {
+    let ids: Vec<str> = ["posts.create", "posts.get", "root.health"]
+    assert close_matches("post", ids).contains("posts")
+    assert close_matches("posts.creat", ids) == ["posts.create"]
+    assert close_matches("billing", ids).is_empty()
+}
+
+test "a source line is claimed only when the declaration is found exactly once" {
+    provide { std.sys.MemFs } {
+        let body = "@derive(app.moskito_probe.Facts, http.Api)\nservice A {\n    fn x() -> str\n}"
+        let shown = Source { name: "app.A", file: "a.blood", text: "namespace app;\n".concat(body) }
+        let file = "namespace app\n\n".concat(body.replace("app.moskito_probe.Facts, ", ""))
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/a.blood", file)?
+        assert declaration("/p", shown, "x")?.line == .Some(5)
+        assert declaration("/p", shown, "y")?.line == .None
+        std.sys.write_text("/p/a.blood", file.concat("\n").concat(file))?
+        assert declaration("/p", shown, "x")?.line == .None
+    }
+}
+
+test "undeclared effects print as unknown, never as none" {
+    assert effects(Entry {}) == "unknown"
+    assert effects(Entry { effects: .Some(Effects { evidence: "declared", reads: [], writes: [] }) }) == "nothing (declared)"
+}
+
+fn like_resource(name: str, api: str) -> Facts {
+    Facts { service: api.clone(), ops: [FactOp { op: "create", mount: "",
+        params: [Named { name: "input", type_name: "$api.Input" }], returns: "$api.Output", fails: ["$api.Error"],
+        effects: .Some(Effects { evidence: "declared", reads: [], writes: [name.clone()] }) }], types: [] }
+}
+
+test "two resources with the same operations keep their own ids, types, errors and effects" {
+    let all: Vec<Facts> = [
+        Facts { service: "app.Root", ops: [op("posts", "app.Posts", []), op("ratings", "app.Ratings", [])], types: [] },
+        like_resource("posts", "app.Posts"), like_resource("ratings", "app.Ratings"),
+    ]
+    let reached = Vec.new<str>()
+    let found = walk(all, "app.Root", "", [], mut reached)?
+    assert [e.id.clone() for e in found] == ["posts.create", "ratings.create"]
+    for (e, name, api) in [(found[0].clone(), "posts", "app.Posts"), (found[1].clone(), "ratings", "app.Ratings")] {
+        assert e.service == api && e.output == .Some("$api.Output")
+        assert e.errors.len() == 1 && e.errors[0].name == "$api.Error"
+        assert e.params[0].type_name == "$api.Input"
+        let .Some(effects) = e.effects else { assert false; return }
+        assert effects.writes == [name.clone()]
+    }
+}
+
+test "each error type expands to its values and statuses" {
+    let rows: Vec<ErrorRow> = [
+        ErrorRow { group: "app.Failure", name: "app.Failure.Taken", status: .Some(409) },
+        ErrorRow { group: "app.Failure", name: "app.Failure.Broken", status: .Some(500) },
+        ErrorRow { group: "app.Failure", name: "app.Failure.Taken", status: .Some(409) },
+        ErrorRow { group: "app.Big", name: "app.Big", status: .None },
+    ]
+    let found = statuses([ErrorStatus { name: "app.Failure", status: .None }, ErrorStatus { name: "app.Big", status: .None }], rows)
+    assert [failure(e) for e in found] == ["app.Failure.Taken(409)", "app.Failure.Broken(500)", "app.Big(?)"]
+}

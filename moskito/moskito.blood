@@ -2,6 +2,11 @@
 /// `http.ApiContract` that `@derive(http.Api)` generates, so routes are declared once.
 namespace moskito
 
+/// Declares what an operation touches: `@moskito.effects(reads: "posts", writes: "posts titles")`.
+/// Write `@moskito.effects(reads: "")` for an operation that touches nothing. `moskito inspect`
+/// reports it as `declared`: nothing checks it against the SQL that runs.
+pub trait effects {}
+
 /// A rejected request, as RFC 9457 problem details plus a stable `code` and the failing `field`.
 @derive(std.Json)
 pub struct FieldProblem {

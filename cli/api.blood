@@ -1,0 +1,76 @@
+namespace moskito.cli
+
+/// What a command that reads the project says: `text` for people, `data` as JSON for programs.
+struct Reply { ok: bool = true, code: str = "ok", message: str = "", text: str = "", data: str = "null" }
+
+const COMMANDS: str = "Commands: new, generate, inspect, openapi, api diff. See cli/README.md."
+
+/// Runs one command and prints its reply. Every command shares this JSON envelope and these exit
+/// codes: 0 for success, 1 for a refusal or failure, 2 for wrong usage.
+fn answer(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let words = [a.clone() for a in args if a != "--json"]
+    let r = try { reply(words)? } catch {
+        Usage { message } => Reply { ok: false, code: "usage", message },
+        Refusal { message } => Reply { ok: false, code: "refused", message },
+        Failure { code, message } => Reply { ok: false, code, message },
+        std.sys.IoError { path, kind } => Reply { ok: false, code: "io", message: "$path ($kind). Check paths, permissions and that blood is on PATH." },
+        std.json.Bad { at, .. } => Reply { ok: false, code: "internal", message: "Unreadable compiler output at byte $at. Check the blood version." },
+    }
+    if args.contains("--json") {
+        let code = std.json.encode(r.code)
+        let message = std.json.encode(r.message)
+        std.sys.Stdio.write_out("{\"schema_version\":2,\"ok\":${r.ok},\"code\":$code,\"message\":$message,\"data\":${r.data}}\n")?
+    } else {
+        std.sys.Stdio.write_out(r.text)?
+        if !r.message.is_empty() { std.sys.Stdio.eprintln(r.message) }
+    }
+    if r.ok { 0 } else if r.code == "usage" { 2 } else { 1 }
+}
+
+fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    match args.get_cloned(0) ?? "" {
+        "inspect" => {
+            let data = run_inspect(args)?
+            Reply { text: render(data), data: std.json.encode(data) }
+        },
+        "openapi" => {
+            let doc = run_openapi(args)?
+            Reply { text: "$doc\n", data: doc }
+        },
+        "api" => {
+            let changes = run_api_diff(args)?
+            let breaking = [true for c in changes if c.breaking].len()
+            let text = ""
+            for c in changes { text.push("${if c.breaking { "BREAKING" } else { "ok      " }}  ${c.route}  ${c.at} ${c.message}\n") }
+            Reply {
+                ok: breaking == 0, code: if breaking == 0 { "ok" } else { "breaking" }, text, data: std.json.encode(changes),
+                message: if changes.is_empty() { "No changes." } else { "$breaking breaking, ${changes.len() - breaking} compatible." },
+            }
+        },
+        _ => fail Usage { message: COMMANDS },
+    }
+}
+
+/// Writes the API of the project in the current directory, for clients and for `api diff`.
+fn run_openapi(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    if args.len() != 1 { fail Usage { message: "Use moskito openapi. Redirect it to a file to keep it." } }
+    let (project, app) = application()?
+    openapi(last(project.root.replace("/", ".")), "1.0.0", app.routes, app.types)
+}
+
+/// Compares a saved document with another one, or with the project in the current directory.
+fn run_api_diff(args: Vec<str>) -> Vec<Change> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    if args.len() < 3 || args.len() > 4 || args[1] != "diff" { fail Usage { message: "Use moskito api diff <old.json> [<new.json>] [--json]. Make one with moskito openapi." } }
+    let old = document(args[2])?
+    let new = if args.len() == 4 { document(args[3])? } else { std.json.Value.parse(run_openapi(["openapi"])?)? }
+    api_diff(old, new)
+}
+
+fn document(path: str) -> std.json.Value needs { std.sys.Fs } fails { Refusal } {
+    let doc = try { std.json.Value.parse(read(path)?)? } catch {
+        Refusal { message } => fail Refusal { message },
+        std.json.Bad { at, .. } => fail Refusal { message: "$path is not JSON (byte $at)." },
+    }
+    if !text(at(doc, "openapi")).starts_with("3.") { fail Refusal { message: "$path is not an OpenAPI 3 document." } }
+    doc
+}
