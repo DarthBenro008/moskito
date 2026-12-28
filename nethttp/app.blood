@@ -9,19 +9,41 @@ pub fn serve(addr: std.sys.SocketAddr, options: moskito.net.Options = moskito.ne
 }
 
 priv layer Adapter(router: http.Router): moskito.net.Handler needs { http.App } {
-    fn handle(_method: [u8], _target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
-        let parsed = try http.parse_head(head, head.len)
-        let h = match parsed {
-            .Ok(value) => value,
-            .Err(e) => return moskito.net.Response { status: e.status },
-        }
-        let rx = std.bytes.Bytes.with_capacity(head.len + body.len)
-        rx.push_bytes(head)
-        rx.push_bytes(body)
-        let req = http.Request.from_wire(http.WireRequest {
-            head: h, body: std.bytes.Span { off: head.len.to_u32(), len: body.len.to_u32() },
-        }, move rx)
-        convert(http.dispatch(router, mut req))
+    fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
+        moskito.nethttp.handle(router, method, target, head, body)
+    }
+}
+
+/// Answers one request from the routes. Call this from your own `moskito.net.Handler` to stream some
+/// requests and leave the others to a typed app.
+pub fn handle(router: http.Router, method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response needs { http.App } {
+    let h = match try request_head(method.len, target, head, body.len) {
+        .Ok(value) => value,
+        .Err(e) => return moskito.net.Response { status: e.status },
+    }
+    let rx = std.bytes.Bytes.with_capacity(head.len + body.len)
+    rx.push_bytes(head)
+    rx.push_bytes(body)
+    let req = http.Request.from_wire(http.WireRequest {
+        head: h, body: std.bytes.Span { off: head.len.to_u32(), len: body.len.to_u32() },
+    }, move rx)
+    convert(http.dispatch(router, mut req))
+}
+
+/// Describes a head that moskito.net has already checked, without reading its fields again.
+priv fn request_head(method: u64, target: [u8], head: [u8], body: u64) -> http.RequestHead fails { http.Rejected } {
+    let at = 0u64
+    let m = http.parse_method(head, method + 1 + target.len, mut at)?
+    if m is .Trace && body > 0 { fail http.Rejected { status: 400, at: 0 } }
+    // The target is followed by " HTTP/1.1" and a line end.
+    let fields = method + target.len + 12
+    http.RequestHead {
+        method: m,
+        target: std.bytes.Span { off: (method + 1).to_u32(), len: target.len.to_u32() },
+        path_len: std.bytes.find_byte(target, 0, target.len, 63).to_u32(),
+        minor: head[fields - 3] - 48,
+        headers: std.bytes.Span { off: fields.to_u32(), len: (head.len - 2 - fields).to_u32() },
+        header_count: 0, content_length: body, chunked: false, keep_alive: true,
     }
 }
 

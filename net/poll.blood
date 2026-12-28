@@ -1,44 +1,67 @@
 namespace moskito.net
 
-// Level-triggered, with exactly one interest. Pause reads until queued bytes drain.
-priv fn ready(mut c: Conn, cfg: Options, date: [u8], now: u64)
+/// The token of the listener. Finished work has the next one, then come the connections.
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const INBOX: std.sys.Token = std.sys.Token { raw: 1 }
+
+// Level-triggered, with at most one interest. Pause reads until queued bytes drain.
+priv fn ready(mut c: Conn, mut e: Env, shared: Shared, i: u64)
     needs { std.sys.Net, Handler } fails { std.sys.IoError } {
     let f = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move f) }
     if c.tx.is_empty() {
+        if c.rx.cap() == 0 { c.rx = take(mut e) }
         if std.sys.Net.recv_upto(f, mut c.rx, 16384)? == 0 { c.closing = true ; c.eof = true ; return }
-        if c.linger { c.rx.clear() ; return }
-        respond(mut c, cfg, date, now)
+        if c.linger { give(mut e, mut c.rx) ; return }
+        respond(mut c, mut e, shared, i)
     }
     if !c.tx.is_empty() {
         let n = std.sys.Net.send_from(f, c.tx, c.offset)?
         if n == 0 { c.abort = true ; return }
-        sent(mut c, n, cfg, date, now)
+        sent(mut c, n, mut e, shared, i)
     }
 }
 
-priv fn detach(mut p: std.sys.Poller, mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    std.sys.Poll.deregister(mut p, l.slots[i].fd) ?? ()
-    release(mut l, i)
+/// Waits for what the connection needs next, or closes it.
+priv fn watch(mut p: std.sys.Poller, mut l: Loop, i: u64, shared: Shared)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let c = l.slots[i]
+    let fd = c.fd
+    let old = c.watched
+    let done = finished(c)
+    let want: Option<std.sys.InterestFlag> = if done { .None } else if !c.tx.is_empty() { .Some(.Writable) }
+        else if c.busy || (c.pipe is .Some(_) && !hungry(c)) { .None } else { .Some(.Readable) }
+    if want == old && !done { return }
+    match want {
+        // A busy connection is not watched at all, as even an empty interest reports a hang-up again and again.
+        .None => if old is .Some(_) { std.sys.Poll.deregister(mut p, fd) ?? () },
+        .Some(w) => {
+            let token = std.sys.Token { raw: i + 2 }
+            if old is .Some(_) { std.sys.Poll.modify(mut p, fd, token, std.sys.Interest.of(w))? }
+            else { std.sys.Poll.register(mut p, fd, token, std.sys.Interest.of(w))? }
+        },
+    }
+    l.slots[i].watched = want
+    if done { release(mut l, i, shared) }
 }
 
-priv fn run_poll(listener: std.os.Fd, mut l: Loop, stop: std.sync.Atomic<u64>)
+priv fn run_poll(listener: std.os.Fd, cfg: Options, shared: Shared)
     needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut p) ?? ()
+    let l = new_loop(cfg, .Poll { p: p.waker(INBOX)? })
+    defer cleanup(move l)
     let read = std.sys.Interest.of(.Readable)
-    let write = std.sys.Interest.of(.Writable)
     let raw = listener.borrow().raw_fd()
-    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 0 }, read)?
+    std.sys.Poll.register(mut p, raw, LISTENER, read)?
     let events: Vec<std.sys.PollEvent> = []
     let next_tick = 0u64
     let accepting = true
-    let cfg = l.cfg
     loop {
         let _ = std.sys.Poll.wait(mut p, mut events, .Some(TICK))?
-        let now = std.sys.Clock.now() / 1000000
+        l.env.now = std.sys.Clock.now() / 1000000
         for e in events {
-            if e.token.raw == 0 {
+            if e.token.raw == LISTENER.raw {
                 for _ in 0..64 {
                     match try std.sys.Net.accept_nonblocking(listener) {
                         .Err(e) => {
@@ -51,43 +74,45 @@ priv fn run_poll(listener: std.os.Fd, mut l: Loop, stop: std.sync.Atomic<u64>)
                             break
                         },
                         .Ok(f) => {
-                            let fd = std.os.into_raw(move f)
-                            if add(mut l, fd, now) is .Some(i) {
-                                std.sys.Poll.register(mut p, fd, std.sys.Token { raw: i+1 }, read)?
-                            }
+                            if add(mut l, std.os.into_raw(move f), shared) is .Some(i) { watch(mut p, mut l, i, shared)? }
                         },
                     }
                 }
                 continue
             }
-            let i = e.token.raw - 1
+            if e.token.raw == INBOX.raw {
+                hush(l.env.out.wake)
+                while l.env.done.try_recv() is .Ok(n) {
+                    let .Some(i) = heed(mut l, shared, move n) else { continue }
+                    watch(mut p, mut l, i, shared)?
+                }
+                continue
+            }
+            let i = e.token.raw - 2
             if l.slots[i].fd < 0 { continue }
-            let reading = l.slots[i].tx.is_empty()
-            if (try ready(mut l.slots[i], cfg, l.date.view_of(), now)) is .Err(err) {
+            if (try ready(mut l.slots[i], mut l.env, shared, i)) is .Err(err) {
                 if !(err.kind is .WouldBlock) { l.slots[i].abort = true }
             }
-            let empty = l.slots[i].tx.is_empty()
-            if finished(l.slots[i]) { detach(mut p, mut l, i) }
-            else if reading != empty {
-                std.sys.Poll.modify(mut p, l.slots[i].fd, e.token, if empty { read } else { write })?
-            }
+            watch(mut p, mut l, i, shared)?
         }
-        if now >= next_tick {
-            next_tick = now + TICK / 1000000
-            if l.drain == 0 && stop.load(.Acquire) != 0 {
-                if accepting { std.sys.Poll.deregister(mut p, raw)? }
-                tick(mut l, now, true)
-            } else {
-                tick(mut l, now, false)
-                if !accepting && l.drain == 0 {
-                    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 0 }, read)?
-                    accepting = true
+        if l.env.now >= next_tick {
+            next_tick = l.env.now + TICK / 1000000
+            let stop = shared.stop.load(.Acquire) != 0
+            if l.env.drain == 0 && stop && accepting { std.sys.Poll.deregister(mut p, raw)? }
+            tick(mut l.env, stop)
+            if !accepting && !stop {
+                std.sys.Poll.register(mut p, raw, LISTENER, read)?
+                accepting = true
+            }
+            if due(mut l) {
+                for i in 0..l.slots.len() {
+                    if overdue(mut l, i) {
+                        l.slots[i].abort = true
+                        watch(mut p, mut l, i, shared)?
+                    }
                 }
             }
-            for i in 0..l.slots.len() {
-                if l.slots[i].fd >= 0 && expired(l.slots[i], now, l.drain) { detach(mut p, mut l, i) }
-            }
         }
-        if l.drain != 0 && l.free.len() == l.slots.len() { break }
+        if l.env.drain != 0 && l.free.len() == l.slots.len() { break }
     }
 }

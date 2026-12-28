@@ -1,0 +1,217 @@
+namespace moskito.net
+
+/// Pieces that may wait between a handler and its connection, in each direction.
+priv const PIECES: u64 = 4
+
+/// The client is gone, or its reply is complete. Nothing sent from now on has any effect.
+@derive(Copy)
+pub struct Gone {}
+
+/// One request whose body arrives and whose reply leaves in pieces. It may move to another thread, so
+/// one thread can serve many slow clients. Finish it with `finish`, `reply` or `cancel`.
+pub linear struct Exchange {
+    priv parts: std.sync.Sink<std.bytes.Bytes>,
+    priv body: std.sync.Receiver<std.bytes.Bytes>,
+    priv to: Outbox,
+    priv id: u64,
+    priv head: Head,
+    priv read_all: bool = false,
+    priv started: bool = false,
+    /// The length of the reply was given, and `left` bytes of it are missing.
+    priv sized: bool = false,
+    priv left: u64 = 0,
+    /// The reply takes no more bytes.
+    priv shut: bool = false,
+}
+
+/// Appends the next piece of the request body to `into`, or returns false after the last one.
+pub fn Exchange.read(mut x: Exchange, mut into: std.bytes.Bytes) -> bool fails { Gone } {
+    if x.read_all { return false }
+    let Ok(b) = try x.body.recv() else { fail Gone {} }
+    tell(x)
+    x.read_all = b.is_empty()
+    into.push_bytes(b.view_of())
+    !x.read_all
+}
+
+/// Sends the head of the reply and `r.body` as the first piece. Give `length` when it is known.
+/// Otherwise the client learns from the framing where the reply ends.
+pub fn Exchange.start(mut x: Exchange, r: Response, length: Option<u64> = .None) fails { Gone } {
+    if x.started { fail Gone {} }
+    x.started = true
+    let start = start_lines(std.time.Timestamp { ns: x.to.wake.with(|w: Wake| { w.second.load(.Relaxed) }) * 1000000000 })
+    let out = std.bytes.Bytes.new()
+    if !valid(r) {
+        x.shut = true
+        write_response(mut out, start.view_of(), x.head, Response { status: 500 })
+    } else {
+        write_head(mut out, start.view_of(), x.head, r, length)
+        x.shut = x.head.bodyless || empty(r.status)
+        if !x.shut {
+            if length is .Some(n) { x.sized = true ; x.left = n }
+            frame(mut x, mut out, content(r))
+        }
+    }
+    let _ = push(mut x, move out, true)?
+}
+
+/// Sends more of the reply. Waits while the client is slower than the handler.
+pub fn Exchange.write(mut x: Exchange, data: [u8]) fails { Gone } { let _ = put(mut x, data, true)? }
+
+/// Like `write`, but returns false instead of waiting. Then nothing was sent.
+pub fn Exchange.try_write(mut x: Exchange, data: [u8]) -> bool fails { Gone } { put(mut x, data, false)? }
+
+/// Ends the reply. A reply shorter than its given length is cancelled instead.
+pub fn Exchange.finish(move x: Exchange) {
+    if !x.started { x.start(Response {}, .Some(0)) ?? () }
+    if x.left == 0 {
+        if !x.sized && !x.shut && !x.head.old {
+            let last = std.bytes.Bytes.new()
+            last.push_str("0\r\n\r\n")
+            let _ = push(mut x, move last, true) ?? false
+        }
+        // An empty piece marks the end.
+        let _ = push(mut x, std.bytes.Bytes.new(), true) ?? false
+    }
+    x.cancel()
+}
+
+/// Sends a whole reply.
+pub fn Exchange.reply(move x: Exchange, r: Response) {
+    x.start(r, .Some(content(r).len)) ?? ()
+    x.finish()
+}
+
+/// Closes the connection, so that the client can tell that the reply is not complete.
+pub fn Exchange.cancel(move x: Exchange) {
+    let Exchange { parts, body, to, id, .. } = move x
+    parts.release()
+    body.release()
+    post(to, .Look { id })
+    drop_outbox(move to)
+}
+
+priv fn tell(x: Exchange) { post(x.to, .Look { id: x.id }) }
+
+priv fn put(mut x: Exchange, data: [u8], wait: bool) -> bool fails { Gone } {
+    if !x.started { x.start(Response {})? }
+    if x.shut { fail Gone {} }
+    let left = x.left
+    let out = std.bytes.Bytes.with_capacity(data.len + 20)
+    frame(mut x, mut out, data)
+    if out.is_empty() { return true }
+    let ok = push(mut x, move out, wait)?
+    if !ok { x.left = left }
+    ok
+}
+
+priv fn frame(mut x: Exchange, mut out: std.bytes.Bytes, data: [u8]) {
+    if data.len == 0 { return }
+    if x.sized {
+        // More than was promised would be read as the next reply. Never finish this one.
+        if data.len > x.left { x.shut = true ; x.left = std.u64.MAX ; return }
+        x.left -= data.len
+    }
+    let chunked = !x.sized && !x.head.old
+    if chunked { out.push_hex(data.len, 1, .Lower) ; out.push_str("\r\n") }
+    out.push_bytes(data)
+    if chunked { out.push_str("\r\n") }
+}
+
+priv fn push(mut x: Exchange, move part: std.bytes.Bytes, wait: bool) -> bool fails { Gone } {
+    match move (if wait { x.parts.send(move part) } else { x.parts.try_send(move part) }) {
+        .Ok(_) => { tell(x) ; true },
+        .Err(.Full { .. }) => false,
+        .Err(.Closed { .. }) => { x.shut = true ; fail Gone {} },
+    }
+}
+
+/// The other end of an Exchange. Only its reactor uses it.
+priv linear struct Pipe {
+    parts: std.sync.Channel<std.bytes.Bytes>,
+    body: std.sync.Channel<std.bytes.Bytes>,
+}
+
+priv fn drop_pipe(move p: Option<Pipe>) {
+    if move p is .Some(pipe) {
+        let Pipe { parts, body, .. } = move pipe
+        parts.release()
+        body.release()
+    }
+}
+
+/// Whether the handler can take more of the request body.
+priv fn hungry(c: Conn) -> bool { if c.pipe is .Some(p) { !c.decoder.whole && p.body.len() < PIECES } else { false } }
+
+/// Gives the request whose head is at the start of `c.rx` to a worker, unless the queue is full.
+priv fn open(mut c: Conn, mut e: Env, jobs: std.sync.Channel<Job>, id: u64) -> bool {
+    let d = c.decoder.head
+    // Without chunks only the end of the connection can end a reply of unknown length.
+    if d.old { c.decoder.head.close = true }
+    let head = std.bytes.Bytes.with_capacity(d.end)
+    head.push_bytes(c.rx.view_range(0, d.end))
+    let parts = std.sync.Channel.new<std.bytes.Bytes>(PIECES)
+    let body = std.sync.Channel.unbounded<std.bytes.Bytes>()
+    let io = Exchange { parts: parts.sink(), body: body.with_receiver(|r: std.sync.Receiver<std.bytes.Bytes>| { r.share() }), to: share_outbox(e.out), id, head: c.decoder.head }
+    if jobs.try_send(.Stream { head, io }) is .Err(back) {
+        match move back { .Full { item } | .Closed { item } => drop_job(move item) }
+        drop_pipe(.Some(Pipe { parts, body }))
+        return false
+    }
+    drop_pipe(std.mem.replace(mut c.pipe, .Some(Pipe { parts, body })))
+    c.rx.consume(d.end)
+    c.timed = false
+    c.decoder.line = 0
+    c.decoder.left = d.length
+    if d.expect && (d.chunked || d.length > c.rx.len()) {
+        if c.tx.cap() == 0 { c.tx = take(mut e) }
+        c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    true
+}
+
+/// The next piece of the reply, or none yet.
+priv fn next_part(parts: std.sync.Channel<std.bytes.Bytes>) -> Option<std.bytes.Bytes> fails { Gone } {
+    match move parts.try_recv() { .Ok(part) => .Some(move part), .Err(e) => if e is .Closed { fail Gone {} } else { .None } }
+}
+
+/// Moves what it can between the connection and the handler.
+priv fn pump(mut c: Conn, mut e: Env, shared: Shared, id: u64) needs { Handler, std.sys.Net } {
+    while hungry(c) {
+        let Ok(whole) = try read_piece(mut c.decoder, mut c.rx) else { c.abort = true ; return }
+        let piece = std.mem.replace(mut c.decoder.decoded, std.bytes.Bytes.new())
+        if piece.is_empty() && !whole {
+            if c.eof { c.abort = true ; return }
+            break
+        }
+        if c.pipe is .Some(p) {
+            if !piece.is_empty() { let _ = p.body.try_send(move piece) }
+            if whole { let _ = p.body.try_send(std.bytes.Bytes.new()) }
+        }
+        c.decoder.whole = whole
+    }
+    if c.rx.is_empty() { give(mut e, mut c.rx) }
+    if c.sending { return }
+    let quiet = c.tx.is_empty()
+    let done = false
+    while !done && c.tx.len() < BATCH {
+        let .Some(p) = c.pipe else { break }
+        let Ok(got) = try next_part(p.parts) else { c.abort = true ; return }
+        let .Some(part) = move got else { break }
+        if part.is_empty() { done = true }
+        else if c.tx.is_empty() { give(mut e, mut c.tx) ; c.tx = move part }
+        else { c.tx.push_bytes(part.view_of()) }
+    }
+    if done {
+        // The next request starts after the body, which the handler may not have wanted.
+        c.linger = !c.decoder.whole
+        c.closing = c.linger || c.decoder.head.close
+        drop_pipe(std.mem.replace(mut c.pipe, .None))
+        c.decoder = Decoder {}
+        if c.linger { give(mut e, mut c.rx) }
+        if c.tx.is_empty() { flushed(mut c, mut e, shared, id) ; return }
+    }
+    if !c.tx.is_empty() { if quiet { c.until = e.now + e.cfg.write_ms.to_u64() } }
+    else if hungry(c) { c.until = e.now + e.cfg.read_ms.to_u64() }
+    else { c.until = std.u64.MAX }
+}

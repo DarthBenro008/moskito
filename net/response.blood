@@ -3,6 +3,10 @@ namespace moskito.net
 pub service Handler {
     /// All slices borrow this request. The head includes the request line and the final CRLF.
     fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> Response
+    /// Asked when the head has arrived. If true, a worker runs `stream` instead of `handle`, without
+    /// waiting for the body and without a limit on its size. This needs `Options.workers`.
+    fn streams(_method: [u8], _target: [u8], _head: [u8]) -> bool { false }
+    fn stream(_method: [u8], _target: [u8], _head: [u8], move io: Exchange) { io.reply(Response { status: 501 }) }
 }
 
 pub struct Header { name: str, value: str }
@@ -16,9 +20,13 @@ pub struct Response {
     body: Body = .Text(""),
 }
 
-priv fn date_line(t: std.time.Timestamp) -> std.bytes.Bytes {
+priv const OK: str = "HTTP/1.1 200 OK\r\n"
+
+/// The first two lines of a 200. Other replies replace the first one.
+priv fn start_lines(t: std.time.Timestamp) -> std.bytes.Bytes {
     let d = std.time.utc(t)
-    let out = std.bytes.Bytes.with_capacity(37)
+    let out = std.bytes.Bytes.with_capacity(54)
+    out.push_str(OK)
     out.push_str("Date: ")
     out.push_str(std.time.weekday_short(std.time.weekday(d.date)))
     out.push_str(", ")
@@ -51,14 +59,43 @@ priv fn valid(r: Response) -> bool {
     true
 }
 
-priv fn write_response(mut out: std.bytes.Bytes, date: [u8], h: Head, head_only: bool, r: Response) {
-    if h.old { out.push_str("HTTP/1.0 ") } else { out.push_str("HTTP/1.1 ") }
-    if r.status == 200 { out.push_str("200 OK\r\n") }
-    else {
-        out.push_u64(r.status.to_u64())
-        out.push_str(" \r\n")
+priv fn reason(status: u16) -> view str {
+    match status {
+        201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        406 => "Not Acceptable", 409 => "Conflict", 410 => "Gone", 412 => "Precondition Failed", 413 => "Content Too Large",
+        414 => "URI Too Long", 415 => "Unsupported Media Type", 416 => "Range Not Satisfiable", 417 => "Expectation Failed",
+        422 => "Unprocessable Content", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
     }
-    out.push_bytes(date)
+}
+
+/// Replies that have no body.
+priv fn empty(status: u16) -> bool { status == 204 || status == 205 || status == 304 }
+
+priv fn content(r: Response) -> [u8] { match r.body { .Text(s) => s, .Bytes(b) => b.view_of() } }
+
+priv fn write_response(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response) {
+    let body = content(r)
+    write_head(mut out, start, h, r, .Some(body.len))
+    if !h.bodyless && !empty(r.status) { out.push_bytes(body) }
+}
+
+/// A body without a length is chunked, or ends with the connection.
+priv fn write_head(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response, length: Option<u64>) {
+    if r.status == 200 && !h.old { out.push_bytes(start) }
+    else {
+        out.push_str(if h.old { "HTTP/1.0 " } else { "HTTP/1.1 " })
+        out.push_u64(r.status.to_u64())
+        out.push_byte(32)
+        out.push_str(reason(r.status))
+        out.push_str("\r\n")
+        out.push_bytes(start[OK.len()..start.len])
+    }
     if h.close { out.push_str("Connection: close\r\n") }
     else if h.old { out.push_str("Connection: keep-alive\r\n") }
     if !r.content_type.is_empty() {
@@ -73,9 +110,10 @@ priv fn write_response(mut out: std.bytes.Bytes, date: [u8], h: Head, head_only:
         out.push_str("\r\n")
     }
     if r.status == 204 || r.status == 304 { out.push_str("\r\n") ; return }
-    let body: [u8] = match r.body { .Text(s) => s, .Bytes(b) => b.view_of() }
-    out.push_str("Content-Length: ")
-    out.push_u64(if r.status == 205 { 0 } else { body.len })
-    out.push_str("\r\n\r\n")
-    if !head_only && r.status != 205 { out.push_bytes(body) }
+    if length is .Some(n) {
+        out.push_str("Content-Length: ")
+        out.push_u64(if r.status == 205 { 0 } else { n })
+        out.push_str("\r\n")
+    } else if !h.old { out.push_str("Transfer-Encoding: chunked\r\n") }
+    out.push_str("\r\n")
 }

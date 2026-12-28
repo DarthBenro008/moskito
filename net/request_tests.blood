@@ -1,5 +1,9 @@
 namespace moskito.net
 
+priv fn decode(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
+    if read_head(mut d, s, limits)? { read_body(mut d, s, limits)? } else { 0 }
+}
+
 test "framing survives every split" {
     for text in ["GET / HTTP/1.1\r\nHost: h\r\n\r\n", "HEAD / HTTP/1.0\r\n\r\n",
         "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc",
@@ -9,7 +13,7 @@ test "framing survives every split" {
         for i in 0..s.len {
             let d = Decoder {}
             assert decode(mut d, s[0..i], Limits {})? == 0
-            assert decode(mut d, s, Limits {})? == s.len
+            for _ in 0..2 { assert decode(mut d, s, Limits {})? == s.len }
             if d.head.chunked { assert std.bytes.eq(d.decoded.view_of(), "abc") }
         }
     }
@@ -58,4 +62,22 @@ test "random header split agrees with one pass" (seed: u64, mut t: std.Tape) {
     let part = decode(mut b, s.view_range(0, t.pick(s.len())), Limits {}) ?? 999u64
     if part == 0 { assert (decode(mut b, s.view_of(), Limits {}) ?? 999u64) == whole }
     else { assert part == whole }
+}
+
+test "a streamed body is the same however it arrives" {
+    for text in ["3\r\nabc\r\n3;x=y\r\ndef\r\n0\r\nX-Extra: ok\r\n\r\n", "abcdef"] {
+        let s: [u8] = text
+        for step in 1..=s.len {
+            let d = Decoder { head: Head { chunked: s.len > 6 }, left: if s.len > 6 { 0 } else { 6 } }
+            let rx = std.bytes.Bytes.new()
+            let at = 0u64
+            while at < s.len {
+                let to = std.num.min(at + step, s.len)
+                rx.push_bytes(s[at..to])
+                at = to
+                assert read_piece(mut d, mut rx)? == (at == s.len)
+            }
+            assert std.bytes.eq(d.decoded.view_of(), "abcdef") && rx.is_empty()
+        }
+    }
 }

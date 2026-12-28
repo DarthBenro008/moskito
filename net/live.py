@@ -1,4 +1,5 @@
-"""Run python3 net/live.py [--asan]. Build a disposable Blood fixture for both backends."""
+"""Run python3 net/live.py [--asan]. Test a disposable Blood fixture on both backends, with and without workers."""
+import concurrent.futures
 import email.utils
 import os
 import pathlib
@@ -13,24 +14,108 @@ import time
 
 FIXTURE = r'''
 namespace fixture
-layer App: moskito.net.Handler {
+/// Sends one event to every client at a time, from one thread.
+fn hub(clients: std.sync.Channel<moskito.net.Exchange>) needs { std.tasks.Tasks } {
+    let all = Vec.new_linear<moskito.net.Exchange>()
+    for _ in 0..10 { match move (try clients.recv()) { .Ok(c) => all.push_linear(move c), .Err(_) => break } }
+    for i in 0..3u64 { for c in mut all { let _ = try c.try_write("data: ${i}\n\n") } ; std.tasks.sleep(std.time.millis(20)) ?? () }
+    for c in move all { c.finish() }
+}
+layer App(clients: std.sync.Channel<moskito.net.Exchange>): moskito.net.Handler needs { std.tasks.Tasks } {
+    let gone: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn streams(_method: [u8], target: [u8], _head: [u8]) -> bool { target.len > 3 && std.bytes.eq(target[0..3], "/s/") }
+    fn stream(_method: [u8], target: [u8], _head: [u8], move io: moskito.net.Exchange) {
+        let name = target[3..target.len]
+        if std.bytes.eq(name, "hub") {
+            if clients.try_send(move io) is .Err(back) { match move back { .Full { item } | .Closed { item } => item.cancel() } }
+            return
+        }
+        if std.bytes.eq(name, "deny") { io.reply(moskito.net.Response { status: 403, body: .Text("no") }) ; return }
+        let b = std.bytes.Bytes.new()
+        if std.bytes.eq(name, "echo") {
+            loop {
+                b.clear()
+                match try io.read(mut b) {
+                    .Ok(more) => { if !more { break } ; let _ = try io.write(b.view_of()) },
+                    .Err(_) => { let _ = gone.fetch_add(1, .Relaxed) ; break },
+                }
+            }
+        } else if std.bytes.eq(name, "count") {
+            std.tasks.sleep(std.time.millis(300)) ?? ()
+            let n = 0u64
+            loop {
+                b.clear()
+                if !((try io.read(mut b)) is .Ok(true)) { break }
+                n += b.len()
+            }
+            io.reply(moskito.net.Response { body: .Text("${n}") })
+            return
+        } else if std.bytes.eq(name, "big") {
+            let _ = try io.start(moskito.net.Response {}, .Some(67108864))
+            for i in 0..1024u64 { let _ = try io.write(Vec.filled(65536, (i % 251).to_u8())) }
+        } else if std.bytes.eq(name, "short") || std.bytes.eq(name, "long") {
+            let _ = try io.start(moskito.net.Response {}, .Some(4))
+            let _ = try io.write(if name.len == 4 { "12345" } else { "123" })
+        } else if std.bytes.eq(name, "cancel") {
+            let _ = try io.write("abc")
+            io.cancel()
+            return
+        } else {
+            let _ = try io.start(moskito.net.Response { content_type: "text/event-stream", body: .Text("data: first\n\n") })
+            for i in 0..std.u64.MAX {
+                if i == 12 && std.bytes.eq(name, "events") { break }
+                std.tasks.sleep(std.time.millis(100)) ?? ()
+                if (try io.write("data: ${i}\n\n")) is .Err(_) { let _ = gone.fetch_add(1, .Relaxed) ; break }
+            }
+        }
+        io.finish()
+    }
+    let first: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let second: std.sync.WaitFlag = std.sync.WaitFlag.new()
     fn handle(_method: [u8], target: [u8], _head: [u8], body: [u8]) -> moskito.net.Response {
         if std.bytes.eq(target, "/large") {
             return moskito.net.Response { body: .Bytes(Vec.zeroed_u8(8388608)) }
         }
+        if std.bytes.eq(target, "/gone") { return moskito.net.Response { body: .Text("${gone.load(.Relaxed)}") } }
         if std.bytes.eq(target, "/inject") { return moskito.net.Response { content_type: "a\r\nX: bad" } }
+        if std.bytes.eq(target, "/slow") { std.tasks.sleep(std.time.millis(300)) ?? () }
+        // Each of these two can finish only while the other one runs.
+        if std.bytes.eq(target, "/first") {
+            first.notify_all()
+            if !second.wait_timeout(3000000000) { return moskito.net.Response { status: 500 } }
+        }
+        if std.bytes.eq(target, "/second") {
+            second.notify_all()
+            if !first.wait_timeout(3000000000) { return moskito.net.Response { status: 500 } }
+        }
         let out = std.bytes.Bytes.new()
         out.push_bytes(target)
         out.push_bytes(body)
         moskito.net.Response { body: .Bytes(out.into_vec()) }
     }
 }
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, App } {
-        moskito.net.serve(std.sys.SocketAddr.localhost(PORT), moskito.net.Options {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let clients = std.sync.Channel.unbounded<moskito.net.Exchange>()
+    defer clients.close_drain(|move c: moskito.net.Exchange| { c.cancel() })
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let options = moskito.net.Options {
             idle_ms: 350, read_ms: 450, write_ms: 900, drain_ms: 1000,
-            poll_only: POLL, threads: THREADS, connections: 64,
-        })?
+            poll_only: a[1] == "poll", threads: std.num.parse_u64(a[2])?, workers: std.num.parse_u64(a[3])?,
+            queue: 16, connections: 64,
+        }
+        let port = std.num.parse_u64(a[0])?.to_u16()
+        let result: Result<(), std.sys.IoError> = .Ok(())
+        scope {
+            // As in moskito.work, so that signals reach the thread that serves.
+            let mask = std.sys.Signals.open([.Int, .Term])?
+            let h = fork { hub(clients) }
+            mask.close() ?? ()
+            provide { App(clients) } { result = try moskito.net.serve(std.sys.SocketAddr.localhost(port), options) }
+            clients.close()
+            h.join_ok()
+        }
+        result?
     }
 }
 '''
@@ -72,11 +157,148 @@ def reply(stream, head=False, code=200):
     return body
 
 
-def suite(exe, port, signum):
+def blocking(connect, proc, workers):
+    """Handlers that wait for each other, a full queue, and a client that leaves early."""
+    with connect() as a, connect() as b, a.makefile("rb") as f, b.makefile("rb") as g:
+        a.sendall(GET.replace(b"/", b"/first", 1) + GET)
+        time.sleep(.05)
+        b.sendall(GET.replace(b"/", b"/second", 1))
+        assert reply(g) == b"/second" and reply(f) == b"/first" and reply(f) == b"/"
+    slow = GET.replace(b"/", b"/slow", 1)
+    many = [connect() for _ in range(workers + 16 + 5)]
+    for s in many[:workers]:
+        s.sendall(slow)
+    time.sleep(.05)
+    for s in many[workers:]:
+        s.sendall(slow + GET)
+    codes = []
+    for s in many:
+        with s, s.makefile("rb") as f:
+            codes.append(int(f.readline().split()[1]))
+            while f.readline() != b"\r\n":
+                pass
+    assert codes.count(200) == workers + 16 and codes.count(503) == 5, codes
+    for _ in range(workers):
+        with connect() as s:
+            s.sendall(slow)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+    time.sleep(.05)
+    with connect() as s, s.makefile("rb") as f:
+        before = cpu(proc.pid)
+        s.sendall(slow * 2)
+        assert reply(f) == b"/slow" and reply(f) == b"/slow"
+        assert cpu(proc.pid) - before < .15
+
+
+def pieces(f):
+    """Read the head of a chunked reply, then its chunks."""
+    assert f.readline() == b"HTTP/1.1 200 OK\r\n"
+    fields = set()
+    while (line := f.readline()) != b"\r\n":
+        fields.add(line.lower())
+    assert b"transfer-encoding: chunked\r\n" in fields and not any(x.startswith(b"content-length") for x in fields)
+    while size := int(f.readline(), 16):
+        data = f.read(size)
+        assert f.read(2) == b"\r\n"
+        yield data
+    assert f.read(2) == b"\r\n"
+
+
+def streaming(connect, proc):
+    def req(name, method=b"GET", more=b""):
+        return method + b" /s/" + name + b" HTTP/1.1\r\nHost: h\r\n" + more + b"\r\n"
+
+    def gone():
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(GET.replace(b"/", b"/gone", 1))
+            return int(reply(f))
+
+    def peak(reset=False):
+        if reset:
+            pathlib.Path(f"/proc/{proc.pid}/clear_refs").write_text("5")
+        text = pathlib.Path(f"/proc/{proc.pid}/status").read_text()
+        return int(text.split("VmHWM:")[1].split()[0]) / 1024
+
+    # Both directions at once, then the next request on the same connection.
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(req(b"echo", b"POST", b"Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n"))
+        assert f.readline() + f.readline() == b"HTTP/1.1 100 Continue\r\n\r\n"
+        s.sendall(b"1\r\n0\r\n")
+        echo = pieces(f)
+        for i in range(8):
+            assert next(echo) == b"%d" % i
+            time.sleep(.08)
+            s.sendall(b"1\r\n%d\r\n" % (i + 1))
+        s.sendall(b"0\r\n\r\n" + GET + req(b"deny") + req(b"echo", b"HEAD") + req(b"echo") + GET)
+        assert list(echo) == [b"8"] and reply(f) == b"/" and reply(f, code=403) == b"no"
+        assert reply(f) == reply(f) == b"" and reply(f) == b"/"
+    # Bodies far over the limit, with a slow reader on either side, need little memory.
+    base = peak(reset=True)
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(req(b"count", b"POST", b"Content-Length: 67108864\r\n"))
+        for _ in range(1024):
+            s.sendall(bytes(65536))
+        assert reply(f) == b"67108864"
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(req(b"big"))
+        assert f.readline() == b"HTTP/1.1 200 OK\r\n"
+        while (line := f.readline()) != b"\r\n":
+            assert not line.startswith(b"Content-Length") or int(line.split()[1]) == 67108864
+        time.sleep(.3)
+        for i in range(1024):
+            assert f.read(65536) == bytes([i % 251]) * 65536
+    assert peak() - base < 16 or "--asan" in sys.argv, peak() - base  # ASan keeps freed memory
+    # Events arrive when they are sent, and outlast every deadline.
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(req(b"events"))
+        before, last = cpu(proc.pid), time.time()
+        for i, event in enumerate(pieces(f)):
+            assert event == b"data: %s\n\n" % (b"%d" % (i - 1) if i else b"first")
+            assert time.time() - last < .25
+            last = time.time()
+        assert i == 12 and cpu(proc.pid) - before < .15
+    many = [connect() for _ in range(10)]
+    for s in many:
+        s.sendall(req(b"hub"))
+    for s in many:
+        with s, s.makefile("rb") as f:
+            assert b"".join(pieces(f)) == b"data: 0\n\ndata: 1\n\ndata: 2\n\n"
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(b"GET /s/echo HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc" + GET)
+        text = f.read()
+        assert b"Connection: close" in text and b"chunked" not in text and text.endswith(b"\r\n\r\nabc")
+    # A refusal arrives although the client is still sending.
+    with connect() as s, s.makefile("rb") as f:
+        s.sendall(req(b"deny", b"POST", b"Content-Length: 9000000\r\n") + bytes(300000))
+        assert reply(f, code=403) == b"no" and not f.read()
+    # The client can tell that a reply is not complete.
+    for name in (b"short", b"long", b"cancel"):
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(req(name))
+            try:
+                text = f.read()
+            except ConnectionResetError:
+                continue
+            assert not text.endswith((b"0\r\n\r\n", b"1234", b"12345")), text
+    # The handler learns that the client left, stopped sending or sent nonsense.
+    count = gone()
+    for i, more in enumerate((b"forever", b"echo", b"echo")):
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(req(more, b"POST", b"Transfer-Encoding: chunked\r\n") + b"3\r\nabc\r\n" + (b"zz\r\n" if i == 1 else b""))
+            try:
+                assert f.readline() if i == 0 else True
+                assert i == 0 or not f.read().endswith(b"0\r\n\r\n")
+            except ConnectionResetError:
+                pass
+        time.sleep(.3)
+    assert gone() == count + 3, gone()
+
+
+def suite(exe, port, backend, threads, workers, signum):
     def connect():
         return socket.create_connection(("127.0.0.1", port), timeout=4)
 
-    proc = subprocess.Popen([exe])
+    proc = subprocess.Popen([exe, str(port), backend, str(threads), str(workers)])
     try:
         for _ in range(200):
             try:
@@ -127,6 +349,13 @@ def suite(exe, port, signum):
             with connect() as s, s.makefile("rb") as f:
                 s.sendall(msg)
                 assert reply(f, code=code) == b"" and not f.read(), msg
+        # A refused client that keeps sending is not reset before it can read why.
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(GET[:-2] + b"Content-Length: 9000000\r\n\r\n")
+            for _ in range(4):
+                time.sleep(.05)
+                s.sendall(bytes(50000))
+            assert reply(f, code=413) == b"" and not f.read()
         # Slow but steady transfers outlast every deadline above. A trickled head does not.
         with connect() as s:
             s.sendall(LARGE[:-2] + b"Connection: close\r\n\r\n")
@@ -168,6 +397,32 @@ def suite(exe, port, signum):
                 if i % 7 == 1 and i % 30:
                     with s.makefile("rb") as f:
                         assert reply(f) == b"/"
+        # The limit counts all reactors together. Clients beyond it are told so and may be sending.
+        held = [connect() for _ in range(64)]
+        time.sleep(.1)
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(GET + b"x" * 100000)
+            assert reply(f, code=503) == b"" and not f.read()
+        for s in held:
+            s.close()
+        time.sleep(.2)
+        # More input at once than the ring has buffers for. Everybody gets a turn.
+        held = [connect() for _ in range(16 if workers else 48)]
+        for s in held:
+            s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 200000\r\n\r\n" + b"y" * 200000)
+        for s in held:
+            with s, s.makefile("rb") as f:
+                assert reply(f) == b"/" + b"y" * 200000
+        with connect() as s, s.makefile("rb") as f:
+            s.sendall(b"\r\n" + GET + b"\r\n" + GET + b"\r\n\r\n" + GET)
+            assert reply(f) == b"/" and reply(f) == b"/" and reply(f, code=400) == b"" and not f.read()
+        if workers:
+            blocking(connect, proc, workers)
+            streaming(connect, proc)
+        else:
+            with connect() as s, s.makefile("rb") as f:
+                s.sendall(GET.replace(b"/", b"/s/echo", 1))
+                assert reply(f, code=501) == b"" and not f.read()
         with connect() as s, s.makefile("rb") as f:
             s.sendall(POST)
             assert f.readline() == b"HTTP/1.1 100 Continue\r\n" and f.readline() == b"\r\n"
@@ -176,6 +431,21 @@ def suite(exe, port, signum):
             s.sendall(b"abc")
             assert reply(f) == b"/abc" and not f.read()
         assert proc.wait(4) == 0
+        if workers:
+            # A signal must not lose a request that a worker is running.
+            proc = subprocess.Popen(proc.args)
+            time.sleep(.3)
+            with connect() as s, s.makefile("rb") as f:
+                s.sendall(GET.replace(b"/", b"/slow", 1))
+                endless = connect()
+                endless.sendall(GET.replace(b"/", b"/s/forever", 1))
+                time.sleep(.05)
+                proc.send_signal(signum)
+                assert reply(f) == b"/slow" and not f.read()
+            # A stream goes on for as long as the drain allows, and is then cut.
+            with endless, endless.makefile("rb") as f:
+                assert 5 < f.read().count(b"data: ") < 13
+            assert proc.wait(4) == 0
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -191,13 +461,17 @@ def main():
         app.mkdir()
         (app / "package.blood").write_text('Package { name: "fixture", entry: "fixture.main", '
             'deps: [Dep { name: "moskito.net", caps: [.Clock,.Net,.Process,.Scheduler] }] }')
-        for poll, threads, port, sig in [("false", "2", 9221, signal.SIGTERM), ("true", "1", 9222, signal.SIGINT)]:
-            (app / "main.blood").write_text(FIXTURE.replace("POLL", poll).replace("THREADS", threads)
-                                            .replace("PORT", str(port)))
-            exe = root / "live"
-            subprocess.run(["blood", "build", "fixture.main", "-o", exe, *sys.argv[1:]], cwd=root, check=True)
-            suite(exe, port, sig)
-            print("passed", port)
+        (app / "main.blood").write_text(FIXTURE)
+        exe = root / "live"
+        subprocess.run(["blood", "build", "fixture.main", "-o", exe, *sys.argv[1:]], cwd=root, check=True)
+        modes = [("ring", 2, 0, signal.SIGTERM), ("poll", 1, 0, signal.SIGINT),
+                 ("ring", 2, 3, signal.SIGINT), ("poll", 1, 3, signal.SIGTERM)]
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            runs = [(m, pool.submit(suite, exe, 9221 + i, *m)) for i, m in enumerate(modes)]
+        for mode, run in runs:
+            print("passed" if run.exception() is None else "FAILED", *mode[:3])
+        for _, run in runs:
+            run.result()
 
 
 if __name__ == "__main__":

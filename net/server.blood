@@ -1,199 +1,366 @@
 namespace moskito.net
 
-@derive(Copy)
 pub struct Options {
     threads: u64 = 1,
-    connections: u64 = 4096,
+    /// Shared by all threads. Further clients are answered 503.
+    connections: u64 = 16384,
     limits: Limits = Limits {},
     idle_ms: u32 = 30000,
     read_ms: u32 = 10000,
     write_ms: u32 = 60000,
     drain_ms: u32 = 5000,
+    /// Threads that run the handler, so that it may block. With 0 it runs on the I/O threads.
+    workers: u64 = 0,
+    /// Requests that may wait for a worker. Any more are answered 503.
+    queue: u64 = 1024,
     poll_only: bool = false,
 }
 
 priv const TICK: u64 = 50000000
+priv const LINGER_MS: u64 = 1000
+/// Clients over the limit that are told so at the same time. Any more are closed at once.
+priv const REFUSALS: u64 = 64
+priv const BATCH: u64 = 65536
+
 priv struct Conn {
     fd: i32,
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     decoder: Decoder = Decoder {},
+    /// A streamed request, whose body and reply pass through here.
+    pipe: Option<Pipe> = .None,
     offset: u64 = 0,
-    read_until: u64 = 0,
-    write_until: u64 = 0,
-    idle_until: u64,
+    /// When to give up on the client: for sending more, for reading more or for staying idle.
+    until: u64 = 0,
+    /// `until` limits the request being received.
+    timed: bool = false,
     reading: bool = false,
     sending: bool = false,
+    /// A worker has the current request.
+    busy: bool = false,
+    /// Waits for a receive buffer.
+    starved: bool = false,
     closing: bool = false,
     eof: bool = false,
     abort: bool = false,
     cancelled: bool = false,
     pausing: bool = false,
+    watched: Option<std.sys.InterestFlag> = .None,
     /// Refused while the client may still be sending. Closing now would reset the connection and could
     /// destroy the reply, so stop writing and discard input until the client closes too.
     linger: bool = false,
 }
 
-priv const LINGER_MS: u64 = 1000
+priv fn unsent(c: Conn) -> bool { c.sending || !c.tx.is_empty() }
 
-priv fn finished(c: Conn) -> bool {
-    c.abort || (c.closing && !c.sending && c.tx.is_empty() && (c.eof || !c.linger))
-}
+priv fn finished(c: Conn) -> bool { !c.busy && (c.abort || (c.closing && !unsent(c) && (c.eof || !c.linger))) }
 
-priv struct Loop {
+priv linear struct Env {
     cfg: Options,
-    slots: Vec<Conn> = [],
-    free: Vec<u64> = [],
-    date: std.bytes.Bytes = std.bytes.Bytes.new(),
-    second: i64 = -1,
+    now: u64 = 0,
     drain: u64 = 0,
+    start: std.bytes.Bytes = std.bytes.Bytes.new(),
+    second: i64 = -1,
+    /// Cleared buffers, last used first out. Idle connections own none, and these are still in cache.
+    spare: Vec<std.bytes.Bytes> = [],
+    done: std.sync.Channel<Note>,
+    out: Outbox,
 }
 
-priv fn tick(mut l: Loop, now: u64, stop: bool) needs { std.sys.Clock } {
+priv fn take(mut e: Env) -> std.bytes.Bytes {
+    match move (try e.spare.pop()) { .Ok(b) => move b, .Err(_) => std.bytes.Bytes.with_capacity(4096) }
+}
+
+priv fn give(mut e: Env, mut b: std.bytes.Bytes) {
+    if b.cap() == 0 { return }
+    let old = std.mem.replace(mut b, std.bytes.Bytes.new())
+    if old.cap() <= 2 * BATCH && e.spare.len() < 128 {
+        old.clear()
+        e.spare.push(move old)
+    }
+}
+
+priv linear struct Loop {
+    env: Env,
+    slots: Vec<Conn> = Vec.new_linear<Conn>(),
+    free: Vec<u64> = [],
+    /// No deadline passes before this time.
+    scan: u64 = 0,
+}
+
+priv struct Shared { stop: std.sync.Atomic<u64>, open: std.sync.Atomic<u64>, jobs: std.sync.Channel<Job> }
+
+priv fn tick(mut e: Env, stop: bool) needs { std.sys.Clock } {
     let t = std.sys.Clock.wall()
-    if t.ns / 1000000000 != l.second {
-        l.date = date_line(t)
-        l.second = t.ns / 1000000000
+    if t.ns / 1000000000 != e.second {
+        e.start = start_lines(t)
+        e.second = t.ns / 1000000000
+        let second = e.second
+        e.out.wake.with(|w: Wake| { w.second.store(second, .Relaxed) })
     }
-    if stop && l.drain == 0 { l.drain = now + l.cfg.drain_ms.to_u64() }
+    if stop && e.drain == 0 { e.drain = e.now + e.cfg.drain_ms.to_u64() }
 }
 
-priv fn add(mut l: Loop, fd: i32, now: u64) -> Option<u64> needs { std.sys.Net } {
-    let c = Conn { fd, idle_until: now + l.cfg.idle_ms.to_u64() }
-    if l.drain == 0 {
-        if (try l.free.pop()) is .Ok(i) { l.slots[i] = move c ; return .Some(i) }
-        if l.slots.len() < l.cfg.connections {
-            l.slots.push(move c)
-            return .Some(l.slots.len() - 1)
-        }
+priv fn add(mut l: Loop, fd: i32, shared: Shared) -> Option<u64> needs { std.sys.Net } {
+    let max = l.env.cfg.connections
+    let count = shared.open.fetch_add(1, .Relaxed)
+    if l.env.drain != 0 || count >= max + REFUSALS {
+        shared.open.fetch_sub(1, .Relaxed)
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+        return .None
     }
-    std.sys.Net.close_quiet(std.os.from_raw(fd))
-    .None
+    let c = Conn { fd, until: l.env.now + l.env.cfg.idle_ms.to_u64() }
+    if count >= max { c.reject(mut l.env, 503) }
+    if (try l.free.pop()) is .Ok(i) { drop_conn(std.mem.replace(mut l.slots[i], move c)) ; return .Some(i) }
+    l.slots.push_linear(move c)
+    .Some(l.slots.len() - 1)
 }
 
-priv fn release(mut l: Loop, i: u64) needs { std.sys.Net } {
+priv fn release(mut l: Loop, i: u64, shared: Shared) needs { std.sys.Net } {
     std.sys.Net.close_quiet(std.os.from_raw(l.slots[i].fd))
-    l.slots[i] = Conn { fd: -1, idle_until: 0 }
+    give(mut l.env, mut l.slots[i].rx)
+    give(mut l.env, mut l.slots[i].tx)
+    drop_conn(std.mem.replace(mut l.slots[i], Conn { fd: -1 }))
     l.free.push(i)
+    let _ = shared.open.fetch_sub(1, .Relaxed)
 }
 
-priv fn expired(c: Conn, now: u64, drain: u64) -> bool {
-    (drain != 0 && (now >= drain || (c.write_until == 0 && c.rx.is_empty()))) ||
-    (if c.write_until != 0 { now >= c.write_until } else if c.read_until != 0 { now >= c.read_until }
-     else { c.rx.is_empty() && now >= c.idle_until })
+priv fn drop_conn(move c: Conn) {
+    let Conn { pipe, .. } = move c
+    drop_pipe(move pipe)
 }
 
-priv fn Conn.reject(mut c: Conn, date: [u8], status: u16) {
+/// Whether some deadline may have passed. If so, ask `overdue` about every slot.
+priv fn due(mut l: Loop) -> bool {
+    let e = l.env.cfg
+    if l.env.drain == 0 && l.env.now < l.scan { return false }
+    l.scan = l.env.now + std.num.min(LINGER_MS, std.num.min(e.idle_ms, std.num.min(e.read_ms, e.write_ms)).to_u64())
+    true
+}
+
+priv fn overdue(mut l: Loop, i: u64) -> bool {
+    let c = l.slots[i]
+    if c.fd < 0 { return false }
+    let drain = l.env.drain
+    if l.env.now >= c.until || (drain != 0 && (l.env.now >= drain || (!unsent(c) && !c.busy && c.pipe is .None && c.rx.is_empty()))) { return true }
+    l.scan = std.num.min(l.scan, c.until)
+    false
+}
+
+priv fn Conn.reject(mut c: Conn, mut e: Env, status: u16) {
     c.closing = true
     c.linger = true
-    c.rx.clear()
-    write_response(mut c.tx, date, Head { close: true }, false, Response { status })
+    give(mut e, mut c.rx)
+    if c.tx.cap() == 0 { c.tx = take(mut e) }
+    write_response(mut c.tx, e.start.view_of(), Head { close: true }, refusal(status))
 }
 
-priv fn respond(mut c: Conn, cfg: Options, date: [u8], now: u64) needs { Handler } {
+priv fn refusal(status: u16) -> Response {
+    Response { status, headers: if status == 503 { [Header { name: "Retry-After", value: "1" }] } else { [] } }
+}
+
+/// Returns the length of the first complete request in `s`, or 0. Then more bytes are needed, unless
+/// the handler wants to stream this request.
+priv fn next(mut d: Decoder, s: [u8], limits: Limits) -> u64 needs { Handler } fails { Bad } {
+    if d.head.end == 0 {
+        if !read_head(mut d, s, limits)? { return 0 }
+        d.streamed = Handler.streams(s[0..d.head.method], s[d.head.method+1..d.head.target], s[0..d.head.end])
+    }
+    if d.streamed { 0 } else { read_body(mut d, s, limits)? }
+}
+
+priv fn respond(mut c: Conn, mut e: Env, shared: Shared, id: u64) needs { Handler, std.sys.Net } {
+    if c.pipe is .Some(_) { pump(mut c, mut e, shared, id) ; return }
     let at = 0u64
-    while at < c.rx.len() && !c.closing && c.tx.len() < 65536 {
+    if c.tx.cap() == 0 { c.tx = take(mut e) }
+    while at < c.rx.len() && !c.closing && c.tx.len() < BATCH {
         let s = c.rx.view_range(at, c.rx.len())
-        let used = match try decode(mut c.decoder, s, cfg.limits) {
-            .Ok(count) => count,
-            .Err(e) => { c.reject(date, e.status) ; break },
+        // RFC 9112 section 2.2: a client may send one empty line too many after a body.
+        if c.decoder.line == 0 && !c.decoder.blank && s.len >= 2 && s[0] == 13 && s[1] == 10 {
+            c.decoder.blank = true
+            c.decoder.scan = 0
+            at += 2
+            continue
         }
-        let h = c.decoder.head
+        let used = match try next(mut c.decoder, s, e.cfg.limits) {
+            .Ok(count) => count,
+            .Err(bad) => { c.reject(mut e, bad.status) ; break },
+        }
+        if c.decoder.streamed {
+            if !c.tx.is_empty() { break }
+            c.rx.consume(at)
+            if e.cfg.workers == 0 { c.reject(mut e, 501) }
+            else if !open(mut c, mut e, shared.jobs, id) { c.reject(mut e, 503) }
+            else { pump(mut c, mut e, shared, id) ; return }
+            break
+        }
         if used == 0 {
             // A head has one deadline, so it cannot be trickled. A body only has to keep arriving.
-            if c.read_until == 0 || h.end != 0 { c.read_until = now + cfg.read_ms.to_u64() }
-            if h.expect {
+            if !c.timed || c.decoder.head.end != 0 { c.until = e.now + e.cfg.read_ms.to_u64() }
+            c.timed = true
+            if c.decoder.head.expect {
                 c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
                 c.decoder.head.expect = false
             }
             break
         }
-        let method = s[0..h.method]
-        let body = if h.chunked { c.decoder.decoded.view_of() } else { s[h.end..used] }
-        let r = Handler.handle(method, s[h.method+1..h.target], s[0..h.end], body)
-        if !valid(r) { c.reject(date, 500) ; break }
-        write_response(mut c.tx, date, h, std.bytes.eq(method, "HEAD"), r)
-        c.closing = h.close
-        c.read_until = 0
+        if e.cfg.workers == 0 { reply(mut c, mut e, call(s, c.decoder, used)) }
+        else {
+            if !c.tx.is_empty() { break }
+            c.rx.consume(at)
+            at = 0
+            if hand_off(mut c, e, shared.jobs, id, used) { break }
+            reply(mut c, mut e, refusal(503))
+        }
+        if c.linger { break }
+        c.timed = false
         c.decoder = Decoder {}
         at += used
     }
     if !c.linger { c.rx.consume(at) }
-    if !c.tx.is_empty() { c.write_until = now + cfg.write_ms.to_u64() }
-    if c.eof && c.tx.is_empty() { c.closing = true }
-}
-
-priv fn sent(mut c: Conn, n: u64, cfg: Options, date: [u8], now: u64) needs { Handler, std.sys.Net } {
-    c.offset += n
-    c.write_until = now + cfg.write_ms.to_u64()
-    if c.offset == c.tx.len() {
-        c.tx.clear()
-        c.offset = 0
-        c.write_until = 0
-        c.read_until = 0
-        c.idle_until = now + cfg.idle_ms.to_u64()
-        if c.linger {
-            c.read_until = now + LINGER_MS
-            let f = std.os.from_raw(c.fd)
-            std.sys.Net.shutdown_write(f) ?? ()
-            let _ = std.os.into_raw(move f)
-        } else if !c.rx.is_empty() || c.eof { respond(mut c, cfg, date, now) }
+    if c.rx.is_empty() { give(mut e, mut c.rx) }
+    if c.tx.is_empty() {
+        give(mut e, mut c.tx)
+        if c.busy { c.until = std.u64.MAX }
+        else if c.eof { c.closing = true }
+    } else {
+        c.until = e.now + e.cfg.write_ms.to_u64()
+        c.timed = false
     }
 }
 
-priv fn reactor(addr: std.sys.SocketAddr, cfg: Options, stop: std.sync.Atomic<u64>)
+priv fn reply(mut c: Conn, mut e: Env, r: Response) {
+    if !valid(r) { c.reject(mut e, 500) ; return }
+    write_response(mut c.tx, e.start.view_of(), c.decoder.head, r)
+    c.closing = c.decoder.head.close
+}
+
+/// Continues a connection whose request a worker has answered.
+priv fn finish(mut c: Conn, mut e: Env, shared: Shared, move w: Work) needs { Handler, std.sys.Net } {
+    let Work { id, used, rx, decoder, response } = move w
+    c.busy = false
+    if c.abort { return }
+    rx.consume(used)
+    rx.push_bytes(c.rx.view_of())
+    give(mut e, mut c.rx)
+    c.rx = move rx
+    if c.tx.cap() == 0 { c.tx = take(mut e) }
+    c.decoder = move decoder
+    reply(mut c, mut e, response)
+    c.decoder = Decoder {}
+    respond(mut c, mut e, shared, id)
+}
+
+priv fn sent(mut c: Conn, n: u64, mut e: Env, shared: Shared, id: u64) needs { Handler, std.sys.Net } {
+    c.offset += n
+    c.until = e.now + e.cfg.write_ms.to_u64()
+    if c.offset == c.tx.len() { flushed(mut c, mut e, shared, id) }
+}
+
+priv fn flushed(mut c: Conn, mut e: Env, shared: Shared, id: u64) needs { Handler, std.sys.Net } {
+    give(mut e, mut c.tx)
+    c.offset = 0
+    c.until = e.now + e.cfg.idle_ms.to_u64()
+    if c.linger {
+        c.until = e.now + LINGER_MS
+        let f = std.os.from_raw(c.fd)
+        std.sys.Net.shutdown_write(f) ?? ()
+        let _ = std.os.into_raw(move f)
+    } else if !c.rx.is_empty() || c.eof || c.pipe is .Some(_) { respond(mut c, mut e, shared, id) }
+}
+
+/// Handles a note from another thread. Returns the connection to look after.
+priv fn heed(mut l: Loop, shared: Shared, move n: Note) -> Option<u64> needs { Handler, std.sys.Net } {
+    match move n {
+        .Answer { work } => {
+            let i = work.id
+            finish(mut l.slots[i], mut l.env, shared, move work)
+            .Some(i)
+        },
+        .Look { id } => {
+            // The stream may have ended since, and the slot may even have a new client.
+            if l.slots[id].pipe is .None { return .None }
+            pump(mut l.slots[id], mut l.env, shared, id)
+            .Some(id)
+        },
+    }
+}
+
+priv fn reactor(addr: std.sys.SocketAddr, cfg: Options, shared: Shared)
     needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 2048, reuse_addr: true, reuse_port: cfg.threads > 1 })?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4096, reuse_addr: true, reuse_port: cfg.threads > 1 })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    let l = Loop { cfg }
-    defer cleanup(l)
-    tick(mut l, std.sys.Clock.now() / 1000000, false)
     if !cfg.poll_only && std.os.linux() {
         if std.sys.Net.native_fd(listener) is .Some(fd) {
             if std.sys.Uring.open(fd) is .Some(r) {
-                run_ring(move r, fd, mut l, stop)?
-                return
+                match move std.sys.UringWake.open(fd) {
+                    .Some(wake) => { run_ring(move r, fd, new_loop(cfg, .Ring { u: std.sync.Shared.new<std.sys.UringWake>(move wake) }), shared)? ; return },
+                    .None => r.close(),
+                }
             }
         }
     }
-    run_poll(listener, mut l, stop)?
+    run_poll(listener, cfg, shared)?
+}
+
+priv fn new_loop(cfg: Options, move bell: Bell) -> Loop needs { std.sys.Clock } {
+    let done = std.sync.Channel.unbounded<Note>()
+    let wake = std.sync.Shared.new<Wake>(Wake { bell, rung: std.sync.Atomic.new(false), second: std.sync.Atomic.new(0i64) })
+    let out = Outbox { done: done.sink(), wake }
+    let l = Loop { env: Env { cfg: cfg.clone(), now: std.sys.Clock.now() / 1000000, done, out } }
+    tick(mut l.env, false)
+    l
 }
 
 pub fn serve(addr: std.sys.SocketAddr, options: Options = Options {})
     needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
-    fails { std.sys.IoError } requires options.threads > 0 && options.connections >= options.threads {
+    fails { std.sys.IoError } requires options.threads > 0 && options.connections > 0 {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let stop = std.sync.Atomic.new(0u64)
+    let shared = Shared {
+        stop: std.sync.Atomic.new(0u64), open: std.sync.Atomic.new(0u64), jobs: std.sync.Channel.new<Job>(options.queue),
+    }
+    defer free_shared(move shared)
     let failure: Option<std.sys.IoError> = .None
-    let next = std.sync.Atomic.new(0u64)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Result<(), std.sys.IoError>, std.tasks.NoError>>()
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..options.workers { workers.push_linear(fork { worker(shared.jobs) }) }
         for _ in 0..options.threads {
             tasks.push_linear(fork {
-                let i = next.fetch_add(1, .Relaxed)
-                let cfg = options
-                cfg.connections = options.connections / options.threads
-                if i < options.connections % options.threads { cfg.connections += 1 }
-                let result = try reactor(addr, cfg, stop)
-                stop.store(1, .Release)
+                let result = try reactor(addr, options, shared)
+                shared.stop.store(1, .Release)
                 result
             })
         }
-        while stop.load(.Acquire) == 0 {
+        while shared.stop.load(.Acquire) == 0 {
             match try std.sys.Signals.wait(signals, .Some(TICK)) {
                 .Ok(.None) => (),
                 .Ok(.Some(_)) => break,
                 .Err(e) => { failure = .Some(e.clone()) ; break },
             }
         }
-        stop.store(1, .Release)
+        shared.stop.store(1, .Release)
         for task in move tasks { if task.join_ok() is .Err(e) { failure = .Some(e.clone()) } }
+        shared.jobs.close()
+        for task in move workers { task.join_ok() }
     }
     if failure is .Some(e) { fail e }
 }
 
-priv fn cleanup(l: Loop) needs { std.sys.Net } {
-    for c in l.slots { if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+priv fn free_shared(move s: Shared) {
+    let Shared { jobs, .. } = move s
+    jobs.close_drain(|move j: Job| { drop_job(move j) })
+}
+
+priv fn cleanup(move l: Loop) needs { std.sys.Net } {
+    let Loop { env, slots, .. } = move l
+    for c in move slots {
+        if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+        drop_conn(move c)
+    }
+    let Env { done, out, .. } = move env
+    drop_outbox(move out)
+    done.release()
 }

@@ -1,0 +1,118 @@
+namespace moskito.net
+
+/// A request on its way to a worker thread and back. Its connection waits, so replies stay in order.
+priv struct Work {
+    id: u64,
+    used: u64,
+    rx: std.bytes.Bytes,
+    decoder: Decoder,
+    response: Response = Response {},
+}
+
+/// What a worker does next.
+priv linear enum Job { Call { work: Work, to: Outbox }, Stream { head: std.bytes.Bytes, io: Exchange } }
+
+/// What a reactor hears from other threads. `Look` means that a streamed request can go on.
+priv enum Note { Answer { work: Work }, Look { id: u64 } }
+
+priv enum Bell { Ring { u: std.sync.Shared<std.sys.UringWake> }, Poll { p: std.sys.Waker } }
+
+priv fn sound(b: Bell) { match b { .Ring { u } => u.with(|u: std.sys.UringWake| { u.signal() }), .Poll { p } => p.wake() } }
+priv fn silence(b: Bell) { match b { .Ring { u } => u.with(|u: std.sys.UringWake| { u.drain() }), .Poll { .. } => () } }
+
+/// Wakes one reactor, at most once until it looks. `second` is the time that it last saw.
+priv struct Wake { bell: Bell, rung: std.sync.Atomic<bool>, second: std.sync.Atomic<i64> }
+
+priv fn ring(w: std.sync.Shared<Wake>) {
+    std.sync.Shared.with<Wake, ()>(w, |w: Wake| {
+        if w.rung.load(.Acquire) || !w.rung.compare_exchange(false, true, .AcqRel, .Acquire).1 { return }
+        sound(w.bell)
+    })
+}
+
+/// Lets the next `ring` through. Look for work after this, not before.
+priv fn hush(w: std.sync.Shared<Wake>) {
+    std.sync.Shared.with<Wake, ()>(w, |w: Wake| {
+        silence(w.bell)
+        w.rung.store(false, .Release)
+    })
+}
+
+priv fn drop_wake(move w: std.sync.Shared<Wake>) {
+    std.sync.Shared.release_with<Wake>(move w, |move w: Wake| {
+        let Wake { bell, .. } = move w
+        match move bell { .Ring { u } => u.release_with(|move u: std.sys.UringWake| { std.sys.UringWake.close(move u) }), .Poll { p } => p.release() }
+    })
+}
+
+priv linear struct Outbox { done: std.sync.Sink<Note>, wake: std.sync.Shared<Wake> }
+
+priv fn share_outbox(o: Outbox) -> Outbox { Outbox { done: o.done.share(), wake: o.wake.share() } }
+
+priv fn drop_outbox(move o: Outbox) {
+    let Outbox { done, wake } = move o
+    done.release()
+    drop_wake(move wake)
+}
+
+priv fn post(o: Outbox, move n: Note) {
+    // This fails only for a stream that has outlived the server.
+    let _ = o.done.try_send(move n)
+    ring(o.wake)
+}
+
+priv fn drop_job(move j: Job) {
+    match move j { .Call { to, .. } => drop_outbox(move to), .Stream { io, .. } => io.cancel() }
+}
+
+/// Gives the request at the start of `c.rx` to a worker, unless the queue is full.
+priv fn hand_off(mut c: Conn, e: Env, jobs: std.sync.Channel<Job>, id: u64, used: u64) -> bool {
+    let work = Work {
+        id, used, rx: std.mem.replace(mut c.rx, std.bytes.Bytes.new()), decoder: std.mem.replace(mut c.decoder, Decoder {}),
+    }
+    match jobs.try_send(.Call { work, to: share_outbox(e.out) }) {
+        .Ok(_) => { c.busy = true ; true },
+        .Err(back) => {
+            match move back {
+                .Full { item } | .Closed { item } => {
+                    match move item {
+                        .Call { work: w, to } => {
+                            drop_outbox(move to)
+                            let Work { rx, decoder, .. } = move w
+                            c.rx = move rx
+                            c.decoder = move decoder
+                        },
+                        other => drop_job(move other),
+                    }
+                },
+            }
+            false
+        },
+    }
+}
+
+/// Runs handlers until the queue is closed and empty.
+priv fn worker(jobs: std.sync.Channel<Job>) needs { Handler } {
+    loop {
+        match move (try jobs.recv()) {
+            .Ok(job) => match move job {
+                .Call { work, to } => {
+                    work.response = call(work.rx.view_of(), work.decoder, work.used)
+                    post(to, .Answer { work })
+                    drop_outbox(move to)
+                },
+                .Stream { head, io } => {
+                    let h = io.head
+                    let s = head.view_of()
+                    Handler.stream(s[0..h.method], s[h.method+1..h.target], s, move io)
+                },
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn call(s: [u8], d: Decoder, used: u64) -> Response needs { Handler } {
+    Handler.handle(s[0..d.head.method], s[d.head.method+1..d.head.target], s[0..d.head.end],
+        if d.head.chunked { d.decoded.view_of() } else { s[d.head.end..used] })
+}

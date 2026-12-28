@@ -1,6 +1,6 @@
 # moskito.net
 
-Buffered HTTP/1.1 for Blood 0.0.25. Add
+A small and fast HTTP/1.1 server for Blood 0.0.25. Add
 `Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }`.
 Run the [example](../examples/nethello/main.blood) with `blood run nethello.main`
 and request `http://127.0.0.1:9204/`.
@@ -26,30 +26,83 @@ and decoded body until it returns. Responses own their text or byte vector. Set
 The writer controls Date, Connection, Content-Length and framing. Invalid fields
 cause a closing 500.
 
-## Scheduling and limits
+## Threads, workers and limits
 
-Each reactor owns one listener and its connections. Multiple threads use SO_REUSEPORT
-and divide the connection budget between listeners. A busy shard may reject a connection
-even when another has space. The defaults in [Options](server.blood) are one thread,
-4096 connections and 30 seconds idle. A request head must arrive within 10 seconds. A
-body may take longer if it never pauses for 10 seconds, and a response if the client
-never stops reading for 60 seconds. Timers are checked about every 50 ms. SIGINT and SIGTERM stop admission
-and allow up to five seconds to drain. Code already executing in a handler cannot be
-preempted. Choose a fixed port for multiple reactors.
+By default the handler runs on the I/O thread that read the request. This is the fastest way, but
+a handler that waits also stalls **every other connection of that thread**. If handlers wait for a
+database, a file or another service, set `workers`:
 
-A blocking handler stalls **every connection on its reactor**. For background work
-use [moskito.work.run](../work/README.md) around `serve`, provide the queue sink
-to the handler layer and use `try_send` with owned data. Return 202 on admission
-or 503 when full. Waiting for a worker reply still blocks this reactor. For blocking
-request/response services use [moskito.serve](../moskito/serve.blood).
+```blood
+moskito.net.Options { threads: 2, workers: 32, queue: 1024 }
+```
+
+Then handlers run on 32 worker threads and may block. Pipelined replies keep their order, because
+a connection has at most one request on a worker. When `queue` requests are waiting, further ones
+get 503 with `Retry-After: 1`. With `workers: 0` this costs almost nothing. A request that a client has
+given up on still takes its turn. For work that should continue after the reply use
+[moskito.work](../work/README.md).
+
+`threads` is the number of I/O threads. Each has its own listener and connections, and the kernel
+spreads new connections over them (SO_REUSEPORT). Choose a fixed port for more than one. All of
+them share the limit of `connections` (16384). Clients beyond it get 503. When 64 of those are
+still being told so, further ones are closed at once.
+
+A connection may be idle for 30 seconds. A request head must arrive within 10 seconds. A body may
+take longer if it never pauses for 10 seconds, and a response if the client never stops reading
+for 60 seconds. Timers are checked about every 50 ms. All of this is in [Options](server.blood).
+Check `ulimit -n`: out of descriptors, the server waits until some are free.
+
+SIGINT and SIGTERM stop new connections and close idle ones. Requests that have begun get five seconds
+to finish. After that their connections are closed, but `serve` still waits for running handlers.
 
 [Limits](request.blood) defaults to 16 KiB for the head, 8 KiB for the target
 and 1 MiB for the decoded body. Chunk metadata has a separate head-sized budget.
 The parser accepts origin-form and OPTIONS *, HTTP/1.0 and HTTP/1.1. It discards
-validated trailers and supports only chunked transfer coding. Bodies and individual
-responses must fit in memory. The reactor batches replies up to a 64 KiB threshold,
-then pauses dispatch and limits extra input while writing. An extreme read-ahead
-burst racing a receive cancellation can close the connection.
+validated trailers and supports only chunked transfer coding. One empty line before a
+request is ignored. Bodies and responses of `handle` must fit in memory; stream larger ones.
+Replies are batched up to 64 KiB, then dispatch pauses, and so does reading while more than
+64 KiB of further input wait.
+
+## Streaming
+
+For large uploads, large downloads and server-sent events, answer `true` from `streams`. A worker
+then runs `stream` as soon as the head has arrived, so this needs `workers`. The body is not
+limited by `Limits.body`, and neither side is ever held in memory as a whole.
+
+```blood
+layer App: moskito.net.Handler {
+    fn handle(_method: [u8], _target: [u8], _head: [u8], _body: [u8]) -> moskito.net.Response {
+        moskito.net.Response { status: 404 }
+    }
+    fn streams(_method: [u8], target: [u8], _head: [u8]) -> bool { std.bytes.eq(target, "/echo") }
+    fn stream(_method: [u8], _target: [u8], _head: [u8], move io: moskito.net.Exchange) {
+        let piece = std.bytes.Bytes.new()
+        while (try io.read(mut piece)) is .Ok(true) {
+            if (try io.write(piece.view_of())) is .Err(_) { break }
+            piece.clear()
+        }
+        io.finish()
+    }
+}
+```
+
+`streams` runs on the I/O thread, so it must not wait. An `Exchange` has these operations:
+
+- `read(mut into)` appends the next piece of the body. It returns false after the last one.
+- `start(response, length)` sends the head, with `response.body` as the first piece. Without a
+  length the reply is chunked. This call is optional.
+- `write(data)` waits while the client is slower than the handler. `try_write(data)` returns false
+  instead. At most four pieces wait in each direction, so choose their size.
+- `finish()` ends the reply. `reply(response)` sends a whole one. `cancel()` closes the connection,
+  so that the client can tell that the reply is not complete.
+
+They fail with `Gone` when the client has left or the server is stopping. A silent client that has
+left is noticed by the next write, so send something now and then to an event stream.
+
+A stream uses its worker until `stream` returns. To serve many event streams from one thread, send
+the `Exchange` there through a channel, return, and use `try_write`. Start such a thread while SIGINT
+and SIGTERM are blocked, as [moskito.work](../work/work.blood) does. `http.sse_event` writes the
+text of an event into a `Bytes`.
 
 ## Typed apps
 
@@ -65,19 +118,21 @@ provide { std.sys.Host, std.tasks.PoolTasks, Hello.Live, Hello.Http.App } {
 ```
 
 The [adapter](../nethttp/app.blood) compiles routes once and dispatches a buffered
-`http.Request`. It reparses the head under HTTP's own parser limits and copies
-the head and decoded body. Configure admission limits in `moskito.net.Options`.
-It does not implement Exchange streaming, route-specific transport policy, or upgrades.
+`http.Request`. The head is parsed once, by moskito.net. The head and body are copied once.
+Set limits and workers in `moskito.net.Options`. Routes cannot stream. To add streams, write a
+`moskito.net.Handler` whose `handle` calls `moskito.nethttp.handle` with the router from
+`http.compile_app`. Route-specific transport policy and upgrades are not supported.
 
 ## Backends and tests
 
-Linux uses `std.sys.Uring` with eight outstanding single-shot accepts, multishot
-receive, the standard 128 provided buffers and batched sends. A send buffer belongs
-to the ring until its completion. Closing slots wait for terminal completions before
-reuse. If opening the ring fails or `poll_only` is set, `std.sys.Poll` supplies
-epoll on Linux. The same fallback targets kqueue on macOS and WSAPoll on Windows
-(one thread). Only Linux has been run. Blood 0.0.25 has no BSD target.
+Linux uses `std.sys.Uring` with 64 outstanding accepts, multishot receive, the 128 receive
+buffers of Blood's ring, and batched sends. When all buffers are in use, connections wait in line
+for one. An idle connection holds no buffer. A send buffer belongs to the ring until its
+completion. Closing slots wait for their last completions before reuse. If opening the
+ring fails or `poll_only` is set, `std.sys.Poll` supplies epoll on Linux. The same fallback
+targets kqueue on macOS and WSAPoll on Windows (one thread). Only Linux has been run. Blood
+0.0.25 has no BSD target.
 
 Run `blood test --skip-tag postgres`, `blood test --fuzz 500 -k "random header"`
 and `python3 net/live.py`. The live suite builds temporary fixtures on loopback
-ports 9221 and 9222. Add `--asan` to it with a matching Clang sanitizer runtime.
+ports 9221 to 9224. Add `--asan` to it with a matching Clang sanitizer runtime.

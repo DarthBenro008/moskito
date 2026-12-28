@@ -1,41 +1,102 @@
 # Linux loopback measurements
 
-Server CPU microseconds per request, lowest to highest over all rounds. Lower is better. Blood
-0.0.25, Linux 6.12, 4 shared cores: one reactor on core 0 and wrk on cores 1 to 3. Rounds are
-interleaved and last two seconds each: six for the first two servers at 64 connections, three for
-the others, and two at 1000. Every request has a
-different `X-Request-Id`, and every server returns the same 13-byte text.
+Server CPU microseconds per request: the median of all rounds, then the lowest and highest. Lower is
+better. Blood 0.0.25, Linux 6.12, a shared virtual machine with 4 cores: one I/O thread on core 0 and
+wrk on the other three. Rounds are interleaved and last two seconds each: three at 64 and 1000
+connections, two at 4000 and 10,000. Every request has a different `X-Request-Id`, and every server
+returns the same 13-byte text. No request failed.
 
-| Server | 64, plain | 64, 16 pipelined | 1000, plain | 1000, 16 pipelined |
+| Plain requests | 64 | 1000 | 4000 | 10,000 |
 | --- | --- | --- | --- | --- |
-| **moskito.net** | **3.7–5.8** | 0.48–0.67 | 6.6–8.0 | 0.87–0.88 |
-| Blood `http.serve` | 4.9–5.8 | 0.49–0.57 | 7.6–8.6 | 0.76–1.16 |
-| Rust `may_minihttp` | 5.2–6.2 | 0.46–0.55 | 9.9–11.8 | 0.73–1.01 |
-| Rust io_uring probe | 3.6–3.8 | 0.65–0.69 | 5.2–5.7 | 1.00–1.23 |
+| **moskito.net** | **4.1** (4.1–4.2) | **5.9** (4.9–8.3) | **9.7** (8.4–11.1) | **10.1** (9.2–11.0) |
+| moskito.net before | 4.7 (4.0–4.8) | 6.5 (6.3–8.0) | 17.9 (16.5–19.3) | 32.6 (28.3–36.9) |
+| Blood `http.serve` | 5.0 (4.9–6.2) | 7.9 (6.3–8.8) | 11.7 (11.3–12.0) | 11.6 (11.0–12.3) |
+| Rust `may_minihttp` | 5.7 (5.7–5.8) | 10.0 (9.1–10.1) | 11.8 (11.6–11.9) | 14.7 (13.0–16.5) |
+| Rust io_uring probe | 3.8 (3.6–4.4) | 6.8 (5.4–9.7) | 9.8 (8.2–11.4) | 10.1 (9.4–10.8) |
 
-- At 64 connections the median plain request costs 4.0 µs, against 5.3 for Blood and 5.5 for may.
-- At 1000 connections the ranges are close, but the slowest 1% of requests took 16 to 28 ms, against
-  47 to 811 ms for Blood.
-- Pipelined, it is level with Blood or slightly behind.
-- The probe is not a real server: it has no limits, timeouts or live Date. Its generic parser is why
-  it loses when pipelined.
+| 16 pipelined | 64 | 1000 | 4000 | 10,000 |
+| --- | --- | --- | --- | --- |
+| **moskito.net** | **0.40** (0.40–0.42) | **0.58** (0.47–0.72) | **0.77** (0.77–0.78) | **0.80** (0.69–0.90) |
+| moskito.net before | 0.61 (0.58–0.74) | 0.87 (0.82–0.90) | 1.68 (1.45–1.90) | 2.81 (2.79–2.84) |
+| Blood `http.serve` | 0.56 (0.51–0.62) | 0.79 (0.75–0.80) | 0.93 (0.86–1.00) | 1.01 (0.98–1.05) |
+| Rust `may_minihttp` | 0.49 (0.46–0.49) | 0.77 (0.74–0.99) | 0.94 (0.94–0.94) | 1.25 (1.20–1.30) |
+| Rust io_uring probe | 0.65 (0.63–0.66) | 1.29 (1.05–1.31) | 1.29 (1.27–1.30) | 1.47 (1.46–1.49) |
 
-Runs on a shared machine vary a lot. Send varying requests when benchmarking: a server can skip parsing
-identical ones, as an earlier version of this one did, and real clients would see none of that gain.
+The slowest 1% of plain requests took at least this many milliseconds, in the best and the worst round:
 
-Separate kernel tracepoint counts on the reactor thread at 64 showed
-15,131 syscall entries (15,001 io_uring_enter) for 576,980 plain requests
-and 17,226 (17,070 io_uring_enter) for 7,433,200 pipelined requests.
-That is 0.0262 and 0.00232 syscalls per request, excluding signal supervision.
+| | 64 | 1000 | 4000 | 10,000 |
+| --- | --- | --- | --- | --- |
+| **moskito.net** | 1.9–42 | 9–19 | 45–62 | 119–139 |
+| moskito.net before | 1.1–64 | 15–70 | 202–332 | 862–1100 |
+| Blood `http.serve` | 1.3–25 | 13–291 | 55–63 | 115–134 |
+| Rust `may_minihttp` | 1.6–6.4 | 15–16 | 64–79 | 345–518 |
 
-## Ring choice
+- Where it does not win: the probe is faster for plain requests at 64 connections. In the slowest 1%,
+  Blood is level at 4000 and 10,000, and at 64 no server is clearly best.
+- The probe is not a real server: it has no limits, timeouts or live Date.
+- The server core was busy all the time, so wrk was not the limit. wrk reports no useful latency for
+  pipelined requests.
+- Another job ran during some rounds at 64. The worst times there say more about the machine.
+- Shared machines vary a lot. Instructions per request vary by about 1% and are the better guide:
+  20.8k, 23.3k, 25.0k and 25.8k plain, against 22.7k, 31.6k, 97.1k and 209.3k before.
 
-In disposable probes at 64, std.sys.Uring took 3.99–4.09 µs plain and
-0.315–0.328 µs pipelined versus 3.95–4.24 and 0.281–0.375 for a raw C ring
-with multishot accept and 4096 × 2 KiB buffers. At 1000, follow-up plain runs
-were 5.08–5.96 versus 5.56–6.14, pipelined 0.363–0.487 versus 0.317–0.431.
-The C probe sent from static storage and the Blood probe built its output.
-These are transport experiments with minimal parsing. They do not establish
-a 5% equivalence bound. Kept Blood's owned sends and cancellation machinery
-to avoid native code and FFI grants. Its single-shot accept and fixed receive
-pool remain limitations, particularly at high concurrency.
+No fast path depends on requests being alike. Send varying requests when benchmarking: a server can
+skip parsing identical ones, and real clients would see none of that gain.
+
+## What was slow
+
+Blood's ring shares 128 receive buffers between all connections. A receive that finds none fails, and
+the old code asked again at once. With 1000 connections, half a second had 341,165 failed receives
+and 67,193 successful ones. That was about a sixth of the kernel's work, and at 10,000 connections
+most of it. Now such a connection waits in a line until all buffers are free again. The rest of the
+gain is in our own code: a head is scanned once with SIMD instructions, and cleared buffers are
+reused while they are still in the processor's cache.
+
+A ring of our own, with 4096 buffers of 2 KiB, was tried in C. It gained 5 to 8% for plain requests at
+1000 connections. At 4000 and 10,000 it lost, and pipelined requests cost up to 2.5 times as much. So
+there is no native code.
+
+## Typed services and workers
+
+The same typed service, one thread, three rounds. The JSON reply has about 4 KB, and most of its cost
+is the encoding, which all three share.
+
+| | 64, text | 64, JSON | 1000, text | 1000, JSON |
+| --- | --- | --- | --- | --- |
+| **moskito.nethttp** | 4.7 (4.0–5.9) | 10.5 (10.3–12.8) | 5.6 (5.0–5.7) | 13.3 (12.4–14.7) |
+| before the head was parsed only once | 4.6 (4.4–5.0) | 10.4 (9.8–13.1) | 6.0 (5.4–6.5) | 15.1 (13.8–22.0) |
+| Blood `http.serve` | 4.8 (4.7–5.0) | 10.0 (10.0–12.0) | 6.1 (6.0–6.7) | 17.0 (15.3–18.8) |
+
+At 64 connections the times are level. The instructions in our own code are not: 4.5k against 5.3k
+before and 6.0k for Blood. At 1000 JSON connections Blood's slowest 1% took over 1.2 seconds,
+against 20 ms.
+
+The same service with 16 worker threads against `moskito.serve`, whose engine is Blood's. Two rounds,
+the server on two cores and wrk on one. The sleeping handler waits for 5 ms, so 16 workers can answer
+at most 3200 requests per second. CPU per request, requests per second and the slowest 1%:
+
+| | moskito.nethttp, 16 workers | `moskito.serve` |
+| --- | --- | --- |
+| 64, text | 45–56 µs, 30–40k, 40–56 ms | 52–59 µs, 32–37k, 5–10 ms |
+| 1000, text | 23–36 µs, 49–79k, 35 ms | 67–84 µs, 19–26k, 67–188 ms |
+| 64, sleeping | 105–115 µs, 3.1k, 22–23 ms | 113–127 µs, 3.1k, 23–31 ms |
+| 1000, sleeping | 103–129 µs, 2.8–2.9k, 324–399 ms | 128–134 µs, 2.9–3.0k, 328–329 ms |
+
+Workers use less CPU and are otherwise about level. The slowest 1% with a quick handler at 64
+connections is not settled: here it was worse, in an earlier run it was better (3–4 against 6–7 ms).
+With a quick handler, handing the request to a worker makes it cost about ten times as much. Use workers
+only for handlers that wait.
+
+## Memory
+
+Process memory for each of 10,000 idle connections that had each sent one request:
+
+| moskito.net | before | io_uring probe | Blood `http.serve` | `may_minihttp` |
+| --- | --- | --- | --- | --- |
+| **0.5 KB** | 0.6 KB | 1.1 KB | 4.9 KB | 20.4 KB |
+
+The kernel needs about 4 KB more for each end of a connection, whatever the server.
+
+## Not measured
+
+Two I/O threads need more cores than this machine has beside wrk. Only Linux on loopback was measured.

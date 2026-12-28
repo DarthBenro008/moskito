@@ -13,7 +13,7 @@ pub struct Limits {
 priv struct Head {
     method: u64 = 0, target: u64 = 0, end: u64 = 0, length: u64 = 0,
     old: bool = false, close: bool = false, keep: bool = false, expect: bool = false,
-    chunked: bool = false, sized: bool = false, host: bool = false,
+    chunked: bool = false, sized: bool = false, host: bool = false, bodyless: bool = false,
 }
 
 priv struct Decoder {
@@ -23,26 +23,71 @@ priv struct Decoder {
     /// Bytes already known to contain no line end.
     scan: u64 = 0,
     trailers: bool = false,
+    /// The one empty line allowed before a request has been skipped.
+    blank: bool = false,
     decoded: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The part of the current chunk, with its line end, or of a streamed body that is still to come.
+    left: u64 = 0,
+    /// Bytes spent on chunk framing.
+    extra: u64 = 0,
+    streamed: bool = false,
+    /// All of a chunked body has been read, or all of a streamed one passed on.
+    whole: bool = false,
 }
+
+/// A body size that no client reaches.
+priv const ENDLESS: u64 = 1 << 62
 
 @derive(Copy)
 priv struct Bad { status: u16 = 400 }
 
-priv fn token(s: [u8]) -> bool {
-    for b in s {
+priv const TOKEN: [bool; 256] = token_table()
+
+priv fn token_table() -> [bool; 256] {
+    let t = [false; 256]
+    for i in 0..256u64 {
+        let b = i.to_u8()
         let lower = b | 32
-        if (lower >= 97 && lower <= 122) || (b >= 48 && b <= 57) { continue }
-        if !(b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46 ||
-            b == 94 || b == 95 || b == 96 || b == 124 || b == 126) { return false }
+        t[i] = (lower >= 97 && lower <= 122) || (b >= 48 && b <= 57) || b == 33 || (b >= 35 && b <= 39) || b == 42 ||
+            b == 43 || b == 45 || b == 46 || (b >= 94 && b <= 96) || b == 124 || b == 126
     }
-    s.len > 0
+    t
 }
 
-priv fn field(s: [u8]) -> bool {
-    for b in s { if (b < 32 && b != 9) || b == 127 { return false } }
-    true
+/// Length of the name at the start of `s`.
+@inline
+priv fn name_end(s: [u8]) -> u64 {
+    let i = 0u64
+    while i < s.len && TOKEN[s[i].to_u64()] { i += 1 }
+    i
 }
+
+priv fn token(s: [u8]) -> bool { s.len > 0 && name_end(s) == s.len }
+
+@inline
+priv fn controls(s: [u8], at: u64) -> u32 {
+    let v = std.simd.u8x32.load(s, at)
+    (((v < 32) & (v != 9)) | (v == 127)).bitmask()
+}
+
+/// Offset of the first control character other than a tab in `s[from..]`, or its length. In a head
+/// that can only be the CR of a line end, so this finds lines and checks field values in one pass.
+priv fn control(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 32 <= s.len {
+        let m = controls(s, i)
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    if i < s.len && s.len >= 32 {
+        let m = controls(s, s.len - 32) >> (i + 32 - s.len).to_u32()
+        return if m == 0 { s.len } else { i + m.trailing_zeros().to_u64() }
+    }
+    while i < s.len && (s[i] >= 32 || s[i] == 9) && s[i] != 127 { i += 1 }
+    i
+}
+
+priv fn field(s: [u8]) -> bool { control(s, 0) == s.len }
 
 priv fn same(s: [u8], name: str) -> bool { std.bytes.eq_ignore_ascii_case(s, 0, s.len, name) }
 
@@ -60,8 +105,8 @@ priv fn number(s: [u8], base: u64, limit: u64) -> u64 fails { Bad } {
 }
 
 priv fn request_line(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
-    let m = std.bytes.find_byte(s, 0, s.len, 32)
-    if m == s.len || !token(s[0..m]) { fail Bad {} }
+    let m = name_end(s)
+    if m == 0 || m == s.len || s[m] != 32 { fail Bad {} }
     let t = std.bytes.find_byte(s, m + 1, s.len, 32)
     if t - m - 1 > limits.target { fail Bad { status: 414 } }
     if t + 9 != s.len || t == m + 1 || !std.bytes.eq(s[t+1..t+8], "HTTP/1.") || (s[t+8] != 48 && s[t+8] != 49) { fail Bad {} }
@@ -70,14 +115,17 @@ priv fn request_line(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
     h.method = m
     h.target = t
     h.old = s[t+8] == 48
+    h.bodyless = std.bytes.eq(s[0..m], "HEAD")
 }
 
-priv fn header(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
-    let colon = std.bytes.find_byte(s, 0, s.len, 58)
+priv fn header(mut h: Head, s: [u8]) fails { Bad } {
+    let colon = name_end(s)
+    if colon == 0 || colon == s.len || s[colon] != 58 { fail Bad {} }
+    // Only these lengths and initials can name a field that matters here.
+    let c = s[0] | 32
+    if !((colon == 4 && c == 104) || (colon == 6 && c == 101) || (colon == 10 && c == 99) || (colon == 14 && c == 99) ||
+        (colon == 17 && c == 116)) { return }
     let key = s[0..colon]
-    if colon == s.len || !token(key) || !field(s[colon+1..s.len]) { fail Bad {} }
-    // Only these lengths can name a field that matters here.
-    if !(colon == 4 || colon == 6 || colon == 10 || colon == 14 || colon == 17) { return }
     let value = std.bytes.trim_ascii(s[colon+1..s.len])
     if same(key, "Host") {
         if h.host || value.len == 0 { fail Bad {} }
@@ -86,7 +134,7 @@ priv fn header(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
     } else if same(key, "Content-Length") {
         if h.sized || h.chunked { fail Bad {} }
         h.sized = true
-        h.length = number(value, 10, limits.body)?
+        h.length = number(value, 10, ENDLESS)?
     } else if same(key, "Transfer-Encoding") {
         if h.sized || h.chunked || h.old || !same(value, "chunked") { fail Bad {} }
         h.chunked = true
@@ -105,22 +153,22 @@ priv fn header(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
     }
 }
 
-/// Returns the length of the first complete request in `s`, or 0 when more bytes are needed. Call
-/// again with the same bytes plus more: each head line is read once, and a body is never scanned.
-priv fn decode(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
+/// Reads the head at the start of `s`. Returns false when more bytes are needed. Call again with the
+/// same bytes plus more: each line is read once.
+priv fn read_head(mut d: Decoder, s: [u8], limits: Limits) -> bool fails { Bad } {
     let cap = std.num.min(limits.header, s.len)
     while d.head.end == 0 {
-        let i = std.bytes.find_byte2(s, d.scan, cap, 13, 10)
+        let i = control(s[0..cap], d.scan)
         d.scan = i
         if i + 1 >= cap {
             if i < cap && s[i] != 13 { fail Bad {} }
             if s.len >= limits.header { fail Bad { status: 431 } }
-            return 0
+            return false
         }
         if s[i] != 13 || s[i+1] != 10 { fail Bad {} }
         let line = s[d.line..i]
         if d.head.target == 0 { request_line(mut d.head, line, limits)? }
-        else if line.len > 0 { header(mut d.head, line, limits)? }
+        else if line.len > 0 { header(mut d.head, line)? }
         else {
             if !d.head.host && !d.head.old { fail Bad {} }
             d.head.close = d.head.close || (d.head.old && !d.head.keep)
@@ -129,37 +177,68 @@ priv fn decode(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
         d.line = i + 2
         d.scan = d.line
     }
-    if !d.head.chunked {
-        if s.len - d.head.end < d.head.length { return 0 }
-        return d.head.end + d.head.length
+    true
+}
+
+/// Returns the length of the request at the start of `s`, or 0 when more of its body is needed.
+priv fn read_body(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
+    if d.head.chunked { return if chunks(mut d, s, limits.body, limits.header)? { d.line } else { 0 } }
+    if d.head.length > limits.body { fail Bad { status: 413 } }
+    if s.len - d.head.end < d.head.length { 0 } else { d.head.end + d.head.length }
+}
+
+/// Moves what has arrived of a streamed body from `rx` to `d.decoded`. Returns true at its end.
+priv fn read_piece(mut d: Decoder, mut rx: std.bytes.Bytes) -> bool fails { Bad } {
+    if d.head.chunked {
+        let end = chunks(mut d, rx.view_of(), ENDLESS, 16384)?
+        if !d.decoded.is_empty() { d.extra = 0 }
+        rx.consume(d.line)
+        d.line = 0
+        return end
     }
+    let n = std.num.min(d.left, rx.len())
+    d.decoded.push_bytes(rx.view_range(0, n))
+    rx.consume(n)
+    d.left -= n
+    d.left == 0
+}
+
+/// Appends the chunk data in `s[d.line..]` to `d.decoded` and moves `d.line` past it. Returns true at
+/// the end of the body, and false when more bytes are needed.
+priv fn chunks(mut d: Decoder, s: [u8], most: u64, framing: u64) -> bool fails { Bad } {
+    // A request that waited for its turn is looked at again.
+    if d.whole { return true }
     loop {
+        if d.left > 2 {
+            let n = std.num.min(d.left - 2, s.len - d.line)
+            d.decoded.push_bytes(s[d.line..d.line+n])
+            d.line += n
+            d.left -= n
+        }
+        if d.left > 0 {
+            if s.len - d.line < 2 { return false }
+            if s[d.line] != 13 || s[d.line+1] != 10 { fail Bad {} }
+            d.line += 2
+            d.left = 0
+        }
         let i = d.line
         let end = std.bytes.find_byte2(s, i, s.len, 13, 10)
-        if end - i > 1024 || end - d.head.end - d.decoded.len() > limits.header { fail Bad { status: 413 } }
-        if end + 1 >= s.len { return 0 }
+        if end - i > 1024 || d.extra + end - i > framing { fail Bad { status: 413 } }
+        if end + 1 >= s.len { return false }
         if s[end] != 13 || s[end+1] != 10 { fail Bad {} }
+        d.line = end + 2
+        d.extra += d.line - i
         if d.trailers {
-            if i == end { return end + 2 }
+            if i == end { d.whole = true ; return true }
             let colon = std.bytes.find_byte(s, i, end, 58)
             let name = s[i..colon]
             if colon == end || !token(name) || !field(s[colon+1..end]) || same(name, "Content-Length") ||
                 same(name, "Transfer-Encoding") || same(name, "Host") || same(name, "Connection") { fail Bad {} }
-            d.line = end + 2
             continue
         }
         let sep = std.bytes.find_byte(s, i, end, 59)
         if !field(s[sep..end]) { fail Bad {} }
-        let n = number(s[i..sep], 16, limits.body - d.decoded.len())?
-        if n == 0 {
-            d.trailers = true
-            d.line = end + 2
-            continue
-        }
-        if s.len - end < 4 || n > s.len - end - 4 { return 0 }
-        let next = end + 2 + n
-        if s[next] != 13 || s[next+1] != 10 { fail Bad {} }
-        d.decoded.push_bytes(s[end+2..next])
-        d.line = next + 2
+        let n = number(s[i..sep], 16, most - d.decoded.len())?
+        if n == 0 { d.trailers = true } else { d.left = n + 2 }
     }
 }
