@@ -156,6 +156,14 @@ sed -i 's|status: 201)|status: 200)|' app/posts.blood
 run 1 api diff "$dir/api.json" --json
 json 'assert d["code"] == "breaking" and [c["at"] for c in d["data"] if c["breaking"]] == ["201 response"] and d["data"][0]["route"] == "POST /posts"'
 cp "$dir/posts.orig" app/posts.blood
+# Tests that no longer compile do not hide what a change does to clients. Anything else stops.
+echo 'test "stale" { assert gone() }' > app/stale_tests.blood
+run 0 api diff "$dir/api.json"
+grep -q 'some tests do not compile' "$dir/err"
+mv app/stale_tests.blood app/stale.blood
+run 1 api diff "$dir/api.json"
+grep -q 'does not compile' "$dir/err"
+rm app/stale.blood
 run 1 api diff app/main.blood
 run 2 api
 

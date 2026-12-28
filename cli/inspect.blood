@@ -204,7 +204,12 @@ fn compile(project: Project) -> Application needs { std.sys.Fs, std.sys.Process,
     }
     let check = blood(shadow, ["check"])?
     if check.status != (std.sys.Exit.Code { code: 0 }) {
-        fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(check)) }
+        // Tests are not part of the API, and a breaking change breaks them first.
+        let places = [l.clone() for l in said(check).split("\n") if l.trim().starts_with("--> ")]
+        if places.is_empty() || places.any({ l => !l.contains("_tests.blood:") }) {
+            fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(check)) }
+        }
+        std.sys.Stdio.eprintln("moskito: some tests do not compile; run moskito check")
     }
     std.sys.write_text("$shadow/.checked", "")?
 

@@ -222,6 +222,8 @@ A backend in [Blood](https://github.com/anomalyco/blood) with Moskito. Your code
 
 All but `dev` take `--json`. Start with `moskito routes` and `moskito explain` rather than reading every file. Finish with `moskito check && moskito test`.
 
+To review a change without touching the project, work in a copy: `moskito openapi > /tmp/old.json`, `cp -r . /tmp/review`, apply the change there, then `moskito api diff /tmp/old.json` lists what breaks clients and `moskito db plan` what loses data. There is no need to read `vendor/`.
+
 - A service lists its routes and what each can fail with. An error type becomes a status through `impl http.Status`. An undeclared failure does not compile.
 - Invalid JSON is answered with 422 and a bad path value with 400 before a handler runs.
 - Log with `moskito.web.log("info", "message", [("key", value)])`. Keep secrets in `std.Redacted<str>`.
