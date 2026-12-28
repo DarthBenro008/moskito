@@ -34,4 +34,6 @@ docker exec moskito-pg createdb -U postgres moskito_db_test   # once it accepts 
 
 The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@127.0.0.1:55432/moskito_test` by default. The database name must end in `_test`, because the test drops its `posts`, `titles` and `schema_migrations` tables. The migration tests drop tables in a second database, `moskito_db_test`, or the one named by `TEST_DB_DATABASE_URL`.
 
+[MIT License](LICENSE)
+
 Created in [T3 Code](https://t3.codes).
