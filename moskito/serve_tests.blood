@@ -1,0 +1,41 @@
+namespace moskito
+
+@derive(http.Api)
+service Meet {
+    @http.get(path: "/meet")
+    fn meet() -> str
+}
+
+/// Each request waits for the other, so neither can finish unless both run at the same time.
+layer Meet.Both: Meet {
+    let both: std.sync.Latch = std.sync.Latch.new(2)
+
+    fn meet() -> str {
+        both.count_down()
+        if both.wait_timeout(std.time.seconds(5)) { "together" } else { "alone" }
+    }
+}
+
+fn fetch(url: str) -> str needs { http.Client, std.tasks.Tasks } {
+    for _ in 0..100 {
+        if (try http.Client.execute(http.ClientRequest.get(url))) is .Ok(r) { return r.text() ?? "not text" }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    "unreachable"
+}
+
+test "requests run at the same time and a signal ends the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        provide { std.sys.Signals.Test, Meet.Both, Meet.Http.App } {
+            scope {
+                let server = fork { try { serve(48731, Meet.Http.contract(), .{ threads: 2 })?; "stopped" } catch { std.sys.IoError { .. } => "I/O error", e => "routes: $e" } }
+                let one = fork { fetch("http://127.0.0.1:48731/meet") }
+                let two = fetch("http://127.0.0.1:48731/meet")
+                let one = one.join_ok()
+                std.sys.Signals.Test.inject(.Term)
+                assert (one, two) == ("together", "together")
+                assert server.join_ok() == "stopped"
+            }
+        }
+    }
+}

@@ -22,6 +22,9 @@ expect() { # status, body text, curl arguments
 start
 expect 201 '"id":1' -d '{"title":"First","body":"Hello","published":true}' "$base/posts"
 expect 409 Conflict -d '{"title":"First","body":"Again","published":true}' "$base/posts"
+# Twenty clients want one title at the same time: one wins, the rest get 409, and none get a 500.
+race=$(seq 20 | xargs -P 20 -I{} curl -s -o /dev/null -w '%{http_code}\n' -d '{"title":"Race","body":"{}","published":true}' "$base/posts" | sort | uniq -c | tr -s ' \n' ' ')
+echo "race:$race"; [ "$race" = " 1 201 19 409 " ]
 kill "$pid"; wait "$pid" # a clean shutdown exits 0
 start
 expect 200 '"title":"First"' "$base/posts/1"

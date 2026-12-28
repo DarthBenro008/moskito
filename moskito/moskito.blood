@@ -33,16 +33,6 @@ pub layer StrictParams(contract: http.ApiContract): http.App needs { http.App } 
     }
 }
 
-/// Serves the provided app on `127.0.0.1:port` until SIGINT or SIGTERM, then lets open requests
-/// finish and returns, so `defer`red cleanup such as closing a database pool still runs.
-pub fn serve(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    let listener = http.listen(port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
-    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
-}
-
 /// The first path parameter of `req`'s matched route whose text is not a value of its type.
 /// Routes are found by pattern: with mounts, `route_id` is not an index into the contract.
 priv fn bad_param(contract: http.ApiContract, req: http.Request) -> Option<http.ParamContract> {
