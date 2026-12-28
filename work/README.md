@@ -1,10 +1,10 @@
 # moskito.work
 
 Add `Dep { name: "moskito.work", caps: [.Scheduler] }` and provide
-`std.tasks.PoolTasks` at the entry point. The package uses only Blood's standard library.
+`std.sys.Host` and `std.tasks.PoolTasks` at the entry point. The package uses only Blood's standard library.
 
 ```blood
-fn start() -> bool needs { Store, std.tasks.Tasks } {
+fn start() -> bool needs { Store, std.tasks.Tasks, std.sys.Signals } {
     moskito.work.run<u64, bool>(2, 64, |move id: u64| { Store.save(id) },
         |q: std.sync.Sink<u64>| { q.try_send(7).is_ok() })
 }
@@ -27,25 +27,24 @@ through `needs` when their concrete layer state is safe to share across threads.
   kills the entire process. The queue is in memory and shutdown waits for handlers
   to finish, so bound external waits.
 
-## One reply per request
+## Replies
 
-Use a fresh one-slot channel and move its only sink into a linear request.
-The worker releases the sink even if it cannot reply. See [the tests](work_tests.blood)
-for the full sender, including how to release a refused request.
+`ask` queues a job and waits for its typed answer. The worker calls `answer`, or `drop_ask` to give up.
 
 ```blood
-linear struct Request { n: u64, reply: std.sync.Sink<u64> }
-
-fn respond(move req: Request) {
-    let Request { n, reply } = move req
-    defer reply.release()
-    if n > 0 { let _ = reply.send(n * 2) }
-}
+moskito.work.run<moskito.work.Ask<u64, u64>, ()>(2, 16,
+    |move job: moskito.work.Ask<u64, u64>| { moskito.work.answer(move job, |n: u64| { n * 2 }) },
+    |q: std.sync.Sink<moskito.work.Ask<u64, u64>>| {
+        assert moskito.work.ask<u64, u64>(q, 5, 1000000000) is .Ok(10)
+    })
 ```
 
-The sender keeps `let ch = std.sync.Channel.new<u64>(1)`, schedules
-`defer ch.release()`, and sends `Request { n, reply: ch.sink() }`.
-After admission, `ch.recv_timeout(ns)` returns `.Ok(value)`, `.Err(.Timeout)`
-or `.Err(.Closed)` if the last responder released its sink without replying.
-Blood also reports closure for a cancelled wait. Timeout leaves the job running.
-Releasing the channel makes a late send return the reply to the worker.
+The error says what happened: `.Full` (the job never ran, answer 503), `.Timeout` (the job is still
+running, and its late answer is ignored) or `.Closed` (shutting down, or the job was dropped).
+
+## Signals
+
+`run` keeps SIGINT and SIGTERM off its workers, so they reach the calling thread and a server there can
+drain. Threads you start yourself before `moskito.serve` do not have this protection, and a signal
+delivered to one of them ends the process at once. The [jobs example](../examples/jobs/main.blood)
+combines both and its smoke test checks that every accepted job survives SIGTERM.

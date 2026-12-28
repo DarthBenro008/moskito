@@ -10,7 +10,7 @@ layer Live: Counter {
 test "reply, dropped job, full queue and timeout" {
     let gate = std.sync.WaitFlag.new()
     defer gate.close()
-    provide { std.tasks.PoolTasks, Live } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test, Live } {
         run<Ask<u64, u64>, ()>(1, 1, |move job: Ask<u64, u64>| {
             if job.item == 0 { drop_ask(move job) } else {
                 if job.item == 1 { let _ = gate.wait_timeout(2000000000) }
@@ -37,7 +37,7 @@ fn stop(q: std.sync.Sink<u64>) -> u64 fails { Stopped } {
     fail Stopped {}
 }
 
-fn failing() -> u64 needs { Counter, std.tasks.Tasks } fails { Stopped } {
+fn failing() -> u64 needs { Counter, std.tasks.Tasks, std.sys.Signals } fails { Stopped } {
     let gate = std.sync.WaitFlag.new()
     defer gate.close()
     run<u64, u64>(1, 2, |move n: u64| {
@@ -50,7 +50,7 @@ fn failing() -> u64 needs { Counter, std.tasks.Tasks } fails { Stopped } {
 }
 
 test "body failure reaches the caller after the service drains" {
-    provide { std.tasks.PoolTasks, Live } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test, Live } {
         assert (try failing()) is .Err(Stopped {})
         assert Counter.total() == 12
     }
@@ -66,7 +66,7 @@ test "layer sees full and accepted work drains on return" {
     defer gate.close()
     let entered = std.sync.WaitFlag.new()
     defer entered.close()
-    provide { std.tasks.PoolTasks, Live } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test, Live } {
         let late = run<u64, std.sync.Sink<u64>>(1, 1, |move n: u64| {
             entered.notify_all()
             let _ = gate.wait_timeout(2000000000)
@@ -89,7 +89,7 @@ test "layer sees full and accepted work drains on return" {
 
 test "four producers deliver each message exactly once" {
     let counts = Vec.zeroed_atomic_u64(1000)
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test } {
         run<u64, ()>(4, 13, |move n: u64| {
             let _ = counts[n].fetch_add(1, .Relaxed)
         }, |q: std.sync.Sink<u64>| {
@@ -108,7 +108,7 @@ test "two jobs wait for each other" {
     defer a.close()
     let b = std.sync.WaitFlag.new()
     defer b.close()
-    provide { std.tasks.PoolTasks, Live } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test, Live } {
         let answer = run<bool, str>(2, 2, |move first: bool| {
             if first {
                 a.notify_all()
@@ -133,7 +133,7 @@ fn process(n: u64) needs { Counter } fails { Stopped } {
 }
 
 test "one failure leaves the worker running" {
-    provide { std.tasks.PoolTasks, Live } {
+    provide { std.tasks.PoolTasks, std.sys.Signals.Test, Live } {
         run<u64, ()>(1, 2, |move n: u64| {
             try { process(n)? } catch { Stopped {} => Counter.add(1) }
         }, |q: std.sync.Sink<u64>| {

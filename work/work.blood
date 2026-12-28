@@ -1,14 +1,14 @@
 namespace moskito.work
 
 /// Run `workers` consumers of a bounded FIFO alongside `body`. Both sizes must be positive.
-/// Provide `std.tasks.PoolTasks`. On body success or failure, close admission, finish accepted
+/// Provide `std.sys.Host` and `std.tasks.PoolTasks`. On body success or failure, close admission, finish accepted
 /// jobs and join before returning. Handle typed job failures inside `handle` (report or reply).
 /// A runtime trap kills the process. See work/README.md for sending and timed replies.
 @inline
 pub fn run<T: ?Discard + std.Portable, R: ?Discard>(workers: u64, capacity: u64,
     handle: |move T| -> () from { handle },
     body: |std.sync.Sink<T>| -> R from { body } fails E
-) -> R needs { std.tasks.Tasks } fails E {
+) -> R needs { std.tasks.Tasks, std.sys.Signals } fails E {
     // A requires clause disables inlining in Blood 0.0.25, excluding ordinary services.
     assert workers > 0 && capacity > 0
     let queue = std.sync.Channel.new<T>(capacity)
@@ -17,6 +17,9 @@ pub fn run<T: ?Discard + std.Portable, R: ?Discard>(workers: u64, capacity: u64,
     defer sender.release()
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Workers inherit this block, so SIGINT and SIGTERM always reach the calling thread, where a
+        // server can drain. Delivered to a worker, they would kill the process and lose the queue.
+        let mask = block_signals()
         for _ in 0..workers {
             let t = fork {
                 // Native channel waits in defer keep draining even if the scope is cancelled.
@@ -26,12 +29,22 @@ pub fn run<T: ?Discard + std.Portable, R: ?Discard>(workers: u64, capacity: u64,
             }
             tasks.push_linear(move t)
         }
+        unblock_signals(move mask)
         defer {
             queue.close()
             join_all(move tasks)
         }
         body(sender)?
     }
+}
+
+priv fn block_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    (try std.sys.Signals.open([.Int, .Term])).ok()
+}
+
+priv fn unblock_signals(move mask: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    // Opening fails only when the process is out of descriptors at startup.
+    match move mask { .Some(w) => assert (try w.close()).is_ok(), .None => assert false }
 }
 
 priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
