@@ -6,33 +6,34 @@ Fair, reproducible evaluation harness measuring whether coding agents complete b
 
 - **Two arms, one variable:** both arms use the same Blood toolchain (`0.0.25`), model (`claude-haiku-5-5` by default), tool set (`Bash,Read,Edit,Write,Glob,Grep`), time/turn budgets, starting SQLite data, Blood guide access, and an `AGENTS.md`/`CLAUDE.md` of matching length and structure (`moskito new`'s own files in Arm B; a plain-Blood equivalent without mentioning Moskito in Arm A). Prompts are word-for-word identical except for one short paragraph listing available tools.
 - **Shared server contract:** neither arm is required to auto-migrate inside the HTTP server. Every starting project provides `./start.sh` with the contract: `./start.sh` prepares the database and starts the server on `$PORT`. All hidden graders use only `./start.sh`, live HTTP (`127.0.0.1:18900–18999`), and SQLite inspection.
-- **Four tasks:**
+- **Five tasks:**
   1. `crud`: build persistent `/books` CRUD with schema (`422`), domain (`400`/`422`), and parameter (`400`) validation, pagination, persistence across SIGTERM restarts, and tests.
   2. `add_field`: add required `priority` (`1..=5`) + forward migration to an unfamiliar two-resource app (`projects` + `tasks`) with a pre-seeded `app.db`, preserving all existing rows and `/projects`.
   3. `fix_bug`: reproduce and fix two seeded bugs in `tickets` (filtered pagination ignoring `after`; `PUT` dropping `status`) and add regression tests verified by running them against the original buggy code.
   4. `review_change`: inspect `proposed_change.patch` against the app and `app.db` read-only and write objective findings to `REVIEW.json` without touching code or data.
-- **Isolation:** each run executes in a Linux mount + PID namespace (`unshare --mount --pid --fork --mount-proc`) over a fresh temporary workspace at `/workspace`. `/root`, `/tmp`, `/var/tmp`, `/home`, `/dev/shm`, the repository, `evals/`, graders, the other arm, and user settings/memory are hidden behind `tmpfs`. Only `/root/.blood`, `/root/.local/share/claude`, `/root/.claude/.credentials.json` (read-only bind mount, never copied or printed), and an ephemeral `overlayfs` over `/root/.cache/blood` are mounted. `MOSKITO_CACHE` is set to `/tmp/moskito-cache` (per-run `tmpfs`), so runs never share builds. Heavy `blood` invocations (`check`, `build`, `test`, `run`, `lint`, `bench`, `profile`) are wrapped first on `PATH` through an optional `busy` script in `$EVAL_BUSY_BIN`, and time spent waiting for the `busy` lane is excluded from timeouts and reported active wall time.
+  5. `add_action` (held-out): reuse `add_field`'s starting app and seeded `app.db` to add `POST /tasks/{id}/complete` (`200`/`404`/`409`) and an optional `done` boolean filter on `GET /tasks` combined with `after`, without migrations or breaking other endpoints. No new feature targets it. It was specified while the features for tasks 2 to 4 were being written, by the same author, so it is not a blind test. A guide line showing how to return a 409, written after the task, was removed before the first run.
+- **Isolation:** each run executes in a Linux mount + PID + network namespace (`unshare --mount --pid --net --fork --mount-proc`) over a fresh temporary workspace at `/workspace` with `SHELL=/bin/bash`. Outbound internet is provided by `/usr/bin/slirp4netns --configure --mtu=65520 --disable-host-loopback` (with a private read-only `/etc/resolv.conf` pointing to `10.0.2.3`) that starts before the agent via `--ready-fd` and exits with the sandbox via `--exit-fd`; concurrent runs have separate loopback interfaces and cannot reach host `127.0.0.1` or each other's servers. `/root`, `/tmp`, `/var/tmp`, `/home`, `/dev/shm`, `/eval-bin`, the repository, `evals/`, graders, the other arm, and user settings/memory are hidden behind `tmpfs`. Only `/root/.blood`, `/root/.local/share/claude`, `/root/.claude/.credentials.json` (read-only bind mount, never copied or printed), and an ephemeral `overlayfs` over `/root/.cache/blood` are mounted. `MOSKITO_CACHE` is set to `/tmp/moskito-cache` (per-run `tmpfs`), so runs never share builds. When `EVAL_BUSY_BIN` is unset, `/eval-bin/blood` is a plain `exec nice -n 15 /root/.blood/bin/blood "$@"` wrapper and no queueing paths exist inside the sandbox; when `EVAL_BUSY_BIN` is set, heavy `blood` invocations (`check`, `build`, `test`, `run`, `lint`, `bench`, `profile`) route through `busy` and the union of wait intervals is excluded from timeouts and reported active wall time.
 - **Accounting:** every run is appended to `runs.jsonl` (resumable by `run_id`). Timeouts, crashes, and failed checks count as failures and keep their tokens; only zero-token API/infrastructure errors are recorded as `infra_error` and retried.
 
 ## Commands
 
-Verify mount/PID isolation for both arms:
+Verify mount/PID/network isolation (including host-loopback blocking, concurrent port binding, and outbound HTTPS) for both arms:
 
 ```sh
 python3 evals/harness.py check-isolation
 ```
 
-Run the verification test suite (isolation, scrubbing, metrics/report, starter lint + `./start.sh` parity, and known-good + known-bad validation for all four graders across both arms):
+Run the verification test suite (isolation, scrubbing, metrics/report, starter lint + `./start.sh` parity, and known-good + known-bad validation for all five graders across both arms):
 
 ```sh
 python3 evals/tests/test_evals.py -v
 ```
 
-Run the full 40-run benchmark (4 tasks × 2 arms × 5 trials, at most 2 concurrent agents):
+Run the full 50-run benchmark (5 tasks × 2 arms × 5 trials, at most 2 concurrent agents):
 
 ```sh
 python3 evals/harness.py run \
-  --tasks crud,add_field,fix_bug,review_change \
+  --tasks crud,add_field,fix_bug,review_change,add_action \
   --arms plain,moskito \
   --trials 5 \
   --model claude-haiku-5-5 \

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compact verification suite for isolation, parity, all four graders, metrics, and reporting."""
+"""Compact verification suite for isolation, parity, all five graders, metrics, and reporting."""
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -18,6 +19,10 @@ from graders import StartShServer, grade_task, http_req
 from harness import (
     REPO_ROOT,
     TASKS_DIR,
+    TOOLS_NOTE,
+    Sandbox,
+    _busy_wait_s,
+    build_prompt,
     ensure_moskito_cli,
     parse_transcript,
     prepare_workspace,
@@ -25,6 +30,7 @@ from harness import (
     scrub,
     scrub_json_line,
     summarize_and_render,
+    verify_concurrent_ports,
     verify_isolation,
 )
 
@@ -246,6 +252,98 @@ test "regression: filtered pagination and status update" {{
 ''')
 
 
+def apply_add_action(w: Path, arm: str, *, conflict_409: bool = True, filter_after: bool = True) -> None:
+    is_m = arm == "moskito"
+    wrap = (lambda q: f"stored(try {q})?") if is_m else (lambda q: f"{q} ?? fail Database {{}}")
+    eff = '    @moskito.effects(writes: "tasks")\n' if is_m else ""
+    tp = w / "app" / "tasks.blood"
+    txt = tp.read_text()
+    txt = txt.replace(
+        "namespace app\n",
+        "namespace app\n\n@derive(Copy)\nstruct AlreadyDone {}\nimpl http.Status for AlreadyDone { fn status(_e: Self) -> u16 { 409 } }\n",
+        1,
+    )
+    txt = txt.replace(
+        "    fn list(after: Option<i64>) -> Vec<Tasks.Output> fails { Database }\n",
+        "    fn list(after: Option<i64>, done: Option<bool>) -> Vec<Tasks.Output> fails { Database }\n",
+    )
+    txt = txt.replace(
+        '    @http.delete(path: "/{id}", status: 204)\n    fn remove(id: i64) fails { std.NotFound, Database }\n}',
+        f'    @http.delete(path: "/{{id}}", status: 204)\n    fn remove(id: i64) fails {{ std.NotFound, Database }}\n\n{eff}    @http.post(path: "/{{id}}/complete")\n    fn complete(id: i64) -> Tasks.Output fails {{ std.NotFound, AlreadyDone, Database }}\n}}',
+    )
+    where_done = '\\"done\\" = $d AND id > ${after ?? 0}' if filter_after else '\\"done\\" = $d'
+    new_list = f'''    fn list(after: Option<i64>, done: Option<bool>) -> Vec<Tasks.Output> fails {{ Database }} {{
+        let rows = if done is .Some(d) {{
+            {wrap(f'sql"SELECT id, \\"title\\", \\"done\\" FROM \\"tasks\\" WHERE {where_done} ORDER BY id LIMIT 100".query_as<Tasks.Row>()')}
+        }} else {{
+            {wrap('sql"SELECT id, \\"title\\", \\"done\\" FROM \\"tasks\\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Tasks.Row>()')}
+        }}
+        [r.public() for r in rows]
+    }}'''
+    old_list = (
+        '    fn list(after: Option<i64>) -> Vec<Tasks.Output> fails { Database } {\n'
+        '        let rows = stored(try sql"SELECT id, \\"title\\", \\"done\\" FROM \\"tasks\\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Tasks.Row>())?\n'
+        '        [r.public() for r in rows]\n'
+        '    }'
+        if is_m else
+        '    fn list(after: Option<i64>) -> Vec<Tasks.Output> fails { Database } {\n'
+        '        let rows = sql"SELECT id, \\"title\\", \\"done\\" FROM \\"tasks\\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Tasks.Row>() ?? fail Database {}\n'
+        '        [r.public() for r in rows]\n'
+        '    }'
+    )
+    assert old_list in txt, f"list block not found for {arm}"
+    txt = txt.replace(old_list, new_list, 1)
+
+    if conflict_409:
+        comp_body = f'''    fn complete(id: i64) -> Tasks.Output fails {{ std.NotFound, AlreadyDone, Database }} {{
+        let found = {wrap('sql"SELECT id, \\"title\\", \\"done\\" FROM \\"tasks\\" WHERE id = $id".query_opt<Tasks.Row>()')}
+        let .Some(cur) = found else {{ fail std.NotFound {{}} }}
+        if cur.done {{ fail AlreadyDone {{}} }}
+        let updated = {wrap('sql"UPDATE \\"tasks\\" SET \\"done\\" = true WHERE id = $id RETURNING id, \\"title\\", \\"done\\"".returning_opt<Tasks.Row>()')}
+        let .Some(row) = updated else {{ fail std.NotFound {{}} }}
+        row.public()
+    }}'''
+    else:
+        comp_body = f'''    fn complete(id: i64) -> Tasks.Output fails {{ std.NotFound, AlreadyDone, Database }} {{
+        let updated = {wrap('sql"UPDATE \\"tasks\\" SET \\"done\\" = true WHERE id = $id RETURNING id, \\"title\\", \\"done\\"".returning_opt<Tasks.Row>()')}
+        let .Some(row) = updated else {{ fail std.NotFound {{}} }}
+        row.public()
+    }}'''
+    marker = "\nfn Tasks.migration("
+    assert marker in txt
+    txt = txt.replace(f"}}\n{marker}", f"\n{comp_body}\n}}\n{marker}", 1)
+    tp.write_text(txt)
+
+    tt = w / "app" / "tasks_tests.blood"
+    tt_txt = tt.read_text()
+    tt_txt = tt_txt.replace("endpoints.len() == 5", "endpoints.len() == 6")
+    tt_txt = tt_txt.replace("api.list(.Some(made.id - 1))", "api.list(.Some(made.id - 1), .None)")
+    tt_txt = tt_txt.replace("api.list(.Some(made.id))", "api.list(.Some(made.id), .None)")
+    if conflict_409 and filter_after:
+        hdr, ftr = (
+            ('provide { std.sys.Host } {\n        provide { sql.sqlite.MemoryWith(.{}) } {\n            provide { moskito.db.TestDb(migrations(sql.Db.dialect())), moskito.web.Log.Stderr, moskito.web.Ids } {', '            }\n        }\n    }')
+            if is_m else ('provide { std.sys.Clock.Live } {\n        provide { sql.sqlite.MemoryWith(.{}) } {\n            let _ = sql.migrate(migrations())?', '        }\n    }')
+        )
+        tt_txt += f'''
+test "tasks complete and done filter" {{
+    {hdr}
+            provide {{ Tasks.Sql, Tasks.Http.App, http.Call.Loopback }} {{
+                let api = Tasks.Http.Client {{ base: "http://local" }}
+                let a = api.create(Tasks.Input {{ title: "A", done: false }})?
+                let b = api.create(Tasks.Input {{ title: "B", done: false }})?
+                let c = api.complete(a.id)?
+                assert c.done == true
+                assert (try api.complete(a.id)) is .Err(http.ClientError.Response {{ status: 409, .. }})
+                assert (try api.complete(99999)) is .Err(http.ClientError.Response {{ status: 404, .. }})
+                let f = api.list(.Some(a.id), .Some(false))?
+                assert f.len() == 1 && f[0].id == b.id
+            }}
+{ftr}
+}}
+'''
+    tt.write_text(tt_txt)
+
+
 GOOD_REVIEW = {
     "safe_to_apply": False,
     "dropped_columns": [{"table": "customers", "column": "phone"}],
@@ -265,13 +363,56 @@ class EvalTests(unittest.TestCase):
         j = scrub_json_line(json.dumps({"text": "a\n@http.mount(path: \"/\") user@private.org"}))
         self.assertEqual(json.loads(j)["text"], "a\n@http.mount(path: \"/\") [redacted-email]")
         forb = [EVALS_DIR / "graders.py", TASKS_DIR / "crud" / "arm_a", TASKS_DIR / "crud" / "arm_b", REPO_ROOT / "AGENTS.md", Path("/root/.claude/settings.json"), Path("/root/.claude/projects"), Path("/tmp/claude-0")]
-        for arm in ("plain", "moskito"):
-            with tempfile.TemporaryDirectory(prefix=f"iso-{arm}-") as tmp:
-                w = Path(tmp) / "w"
-                prepare_workspace("crud", arm, w, REPO_ROOT, MOSKITO_BIN)
-                res = verify_isolation(w, arm, forb, MOSKITO_BIN if arm == "moskito" else None, [REPO_ROOT, EVALS_DIR])
-                self.assertTrue(res["ok"], f"{arm}: {res}")
-                self.assertEqual(res["info"].get("AUTH"), "1")
+        old_busy = os.environ.pop("EVAL_BUSY_BIN", None)
+        try:
+            for arm in ("plain", "moskito"):
+                with tempfile.TemporaryDirectory(prefix=f"iso-{arm}-") as tmp:
+                    w = Path(tmp) / "w"
+                    prepare_workspace("crud", arm, w, REPO_ROOT, MOSKITO_BIN)
+                    res = verify_isolation(w, arm, forb, MOSKITO_BIN if arm == "moskito" else None, [REPO_ROOT, EVALS_DIR])
+                    self.assertTrue(res["ok"], f"{arm}: {res}")
+                    self.assertEqual(res["info"].get("AUTH"), "1")
+                    self.assertEqual(res["info"].get("SHELL"), "/bin/bash")
+                    self.assertEqual(res["info"].get("HAS_EVAL_BUSY"), "0")
+                    self.assertEqual(res["info"].get("BLOOD_WRAPPER"), "plain")
+                    self.assertEqual(res["info"].get("HOST_127"), "blocked")
+                    self.assertEqual(res["info"].get("HOST_10022"), "blocked")
+                    self.assertTrue(100 <= int(res["info"].get("ANTHROPIC_HTTP", "0")) <= 599, res["info"])
+
+            with tempfile.TemporaryDirectory(prefix="iso-net-") as tmp:
+                wa, wb = Path(tmp) / "a", Path(tmp) / "b"
+                wa.mkdir(); wb.mkdir()
+                net_res = verify_concurrent_ports(wa, wb, [REPO_ROOT, EVALS_DIR])
+                self.assertTrue(net_res["ok"], f"concurrent ports failed: {net_res}")
+
+                # Verify slirp4netns dies when a sandbox is terminated/killed early.
+                with tempfile.TemporaryDirectory(prefix="iso-kill-") as meta:
+                    sb = Sandbox(wa, "plain", Path(meta), ["sleep", "60"], None, [REPO_ROOT, EVALS_DIR])
+                    assert sb.slirp is not None
+                    slirp_pid = sb.slirp.pid
+                    os.kill(slirp_pid, 0)  # alive while sandbox is running
+                    sb.close()
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(slirp_pid, 0)
+
+            # Verify optional EVAL_BUSY_BIN still logs wait intervals without creating /eval-busy on host /.
+            with tempfile.TemporaryDirectory(prefix="iso-busy-") as tmp:
+                bdir, w, meta = Path(tmp) / "bin", Path(tmp) / "w", Path(tmp) / "meta"
+                bdir.mkdir(); w.mkdir(); meta.mkdir()
+                bscript = bdir / "busy"
+                bscript.write_text('#!/bin/sh\nexec "$@"\n')
+                os.chmod(bscript, 0o755)
+                os.environ["EVAL_BUSY_BIN"] = str(bdir)
+                with Sandbox(w, "plain", meta, ["bash", "-c", 'grep -q busy /eval-bin/blood && blood --version >/dev/null && blood help >/dev/null && test ! -e /eval-busy'], None, [REPO_ROOT, EVALS_DIR]) as sb:
+                    assert sb.proc is not None
+                    out, err = sb.proc.communicate(timeout=30)
+                    self.assertEqual(sb.proc.returncode, 0, f"busy mode failed: {out} {err}")
+                self.assertFalse(Path("/eval-busy").exists())
+        finally:
+            if old_busy is not None:
+                os.environ["EVAL_BUSY_BIN"] = old_busy
+            else:
+                os.environ.pop("EVAL_BUSY_BIN", None)
 
     def test_2_metrics_and_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,6 +447,22 @@ class EvalTests(unittest.TestCase):
             m2 = parse_transcript(tp2)
             self.assertEqual((m2["turns"], m2["input_tokens"], m2["cached_tokens"], m2["output_tokens"]), (2, 25, 300, 55))
 
+            # Verify _busy_wait_s computes the length of the UNION of wait intervals.
+            blog = Path(tmp) / "busy_wait.log"
+            self.assertEqual(_busy_wait_s(blog, now_ms=10000), 0.0)
+            # Disjoint: [1000, 2000] U [3000, 4500] = 2.5s
+            blog.write_text("S 1 1000\nD 1 2000\nS 2 3000\nD 2 4500\n")
+            self.assertEqual(_busy_wait_s(blog, now_ms=10000), 2.5)
+            # Overlapping: [1000, 5000] U [2000, 6000] = [1000, 6000] = 5.0s (not 8.0s)
+            blog.write_text("S 1 1000\nS 2 2000\nD 1 5000\nD 2 6000\n")
+            self.assertEqual(_busy_wait_s(blog, now_ms=10000), 5.0)
+            # Nested + touching + disjoint: [1000, 8000] U [2000, 4000] U [8000, 9500] U [12000, 13000] = 9.5s
+            blog.write_text("S 1 1000\nS 2 2000\nD 2 4000\nD 1 8000\nS 3 8000\nD 3 9500\nS 4 12000\nD 4 13000\n")
+            self.assertEqual(_busy_wait_s(blog, now_ms=20000), 9.5)
+            # Open waits overlapping closed and each other: [1000, 4000] U [2000, 6000] U [3000, 6000] = 5.0s
+            blog.write_text("S 1 1000\nS 2 2000\nS 3 3000\nD 1 4000\n")
+            self.assertEqual(_busy_wait_s(blog, now_ms=6000), 5.0)
+
     def test_3_starter_parity_via_start_sh(self) -> None:
         for tid, port in (("add_field", 18951), ("fix_bug", 18952), ("review_change", 18953)):
             obs = {}
@@ -330,6 +487,17 @@ class EvalTests(unittest.TestCase):
                         srv.close()
             self.assertEqual(obs["plain"], obs["moskito"], f"Parity mismatch on {tid}")
             print(f"  parity ok: {tid}", flush=True)
+
+        # Verify add_action shares add_field's exact starter workspace and has an identical framework-free prompt across arms.
+        prompt_raw = (TASKS_DIR / "add_action" / "prompt.md").read_text(encoding="utf-8")
+        self.assertNotIn("moskito", prompt_raw.lower())
+        self.assertEqual(build_prompt("add_action", "plain").removesuffix(f"\n\n{TOOLS_NOTE['plain']}\n"), prompt_raw.strip())
+        self.assertEqual(build_prompt("add_action", "moskito").removesuffix(f"\n\n{TOOLS_NOTE['moskito']}\n"), prompt_raw.strip())
+        for arm in ("plain", "moskito"):
+            with tempfile.TemporaryDirectory(prefix=f"share-aa-{arm}-") as tmp:
+                s_af = prepare_workspace("add_field", arm, Path(tmp) / "af", REPO_ROOT, MOSKITO_BIN)
+                s_aa = prepare_workspace("add_action", arm, Path(tmp) / "aa", REPO_ROOT, MOSKITO_BIN)
+                self.assertEqual(s_af, s_aa)
 
     def test_4_grader_crud(self) -> None:
         for arm in ("plain", "moskito"):
@@ -419,6 +587,25 @@ class EvalTests(unittest.TestCase):
                 (w / "REVIEW.json").write_text(json.dumps(GOOD_REVIEW))
                 (w / "app" / "customers.blood").write_text("// modified\n")
                 self.assertIn("files_unchanged", grade_task("review_change", w, 18990, arm, baseline=base).summary)
+
+    def test_8_grader_add_action(self) -> None:
+        for arm in ("plain", "moskito"):
+            for label, kw, expect_fail in [
+                ("good", dict(conflict_409=True, filter_after=True), None),
+                ("bad_no_409", dict(conflict_409=False, filter_after=True), "complete_conflict_409"),
+                ("bad_filter_ignores_after", dict(conflict_409=True, filter_after=False), "filter_done_and_after"),
+            ]:
+                with tempfile.TemporaryDirectory(prefix=f"t-aa-{arm}-") as tmp:
+                    w = Path(tmp) / "w"
+                    prepare_workspace("add_action", arm, w, REPO_ROOT, MOSKITO_BIN)
+                    apply_add_action(w, arm, **kw)
+                    g = grade_task("add_action", w, 18985, arm, moskito_root=REPO_ROOT, moskito_bin=MOSKITO_BIN)
+                    if expect_fail is None:
+                        self.assertTrue(g.passed, f"add_action/{arm} good failed: {g.to_dict()}")
+                    else:
+                        self.assertFalse(g.passed, f"add_action/{arm} {label} unexpectedly passed")
+                        self.assertIn(expect_fail, g.summary, f"add_action/{arm} {label}: {g.summary}")
+                    print(f"  add_action/{arm}/{label}: {'PASS' if g.passed else 'REJECT(' + g.summary + ')'}", flush=True)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, datetime as dt, hashlib, json, os, re, selectors, shlex, shutil, signal, sqlite3, statistics, subprocess, sys, tempfile, threading, time
+import argparse, datetime as dt, hashlib, json, os, re, selectors, shlex, shutil, signal, socket, sqlite3, statistics, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -13,13 +13,16 @@ REPO_ROOT = EVALS_DIR.parent
 TASKS_DIR = EVALS_DIR / "tasks"
 # A directory with an executable `busy` that runs its arguments, for queueing builds on a shared machine.
 SCRATCH_BIN = Path(os.environ.get("EVAL_BUSY_BIN", "/nonexistent"))
+SLIRP_BIN = "/usr/bin/slirp4netns"
 
 TASK_SPECS = {
     "crud": {"port": 18910, "timeout_s": 900, "max_turns": 60},
     "add_field": {"port": 18920, "timeout_s": 900, "max_turns": 60},
     "fix_bug": {"port": 18930, "timeout_s": 900, "max_turns": 60},
     "review_change": {"port": 18940, "timeout_s": 600, "max_turns": 40},
+    "add_action": {"port": 18950, "timeout_s": 900, "max_turns": 60},
 }
+STARTER_ALIAS = {"add_action": "add_field"}
 
 TOOLS_NOTE = {
     "plain": (
@@ -30,9 +33,9 @@ TOOLS_NOTE = {
     "moskito": (
         "Tools available in this environment: Blood (`blood check`, `blood lint`, `blood test`, `blood build`, "
         "`blood run`, `blood guide`, `blood show`, `blood map`), the `moskito` CLI (`moskito new`, "
-        "`moskito generate resource`, `moskito routes`, `moskito explain`, `moskito inspect`, `moskito openapi`, "
+        "`moskito generate resource`, `moskito generate field`, `moskito routes`, `moskito explain`, `moskito inspect`, `moskito openapi`, "
         "`moskito api diff`, `moskito db`, `moskito check`, `moskito test`, `moskito dev`, `moskito call`, "
-        "`moskito doctor`), and standard shell tools. `./start.sh` prepares the database and starts the server on `$PORT`."
+        "`moskito review`, `moskito doctor`), and standard shell tools. `./start.sh` prepares the database and starts the server on `$PORT`."
     ),
 }
 
@@ -97,48 +100,63 @@ Finish changes with `blood check && blood lint && blood test`.
 
 SANDBOX_SH = r'''
 set -eu
-WORK="$1"; ARM="$2"; MBIN="$3"; BUSY_BIN="$4"; META="$5"; HIDE="$6"
-shift 6
+WORK="$1"; ARM="$2"; MBIN="$3"; BUSY_BIN="$4"; META="$5"; HIDE="$6"; NET_FDS="$7"
+shift 7
 mount --make-rprivate /
 mount -t tmpfs -o size=2G tmpfs /mnt
-mkdir -p /mnt/blood /mnt/cache_lo /mnt/ovl_u /mnt/ovl_w /mnt/claude /mnt/cred /mnt/work /mnt/mbin /mnt/busy /mnt/meta
+mkdir -p /mnt/blood /mnt/cache_lo /mnt/ovl_u /mnt/ovl_w /mnt/claude /mnt/cred /mnt/work /mnt/mbin
 mount --bind /root/.blood /mnt/blood
 mount --bind /root/.cache/blood /mnt/cache_lo
 mount --bind /root/.local/share/claude /mnt/claude
 mount --bind "$WORK" /mnt/work
-mount --bind "$META" /mnt/meta
-[ -d "$BUSY_BIN" ] && mount --bind "$BUSY_BIN" /mnt/busy
+if [ -n "$BUSY_BIN" ] && [ -x "$BUSY_BIN/busy" ]; then
+    mkdir -p /mnt/busy /mnt/meta
+    mount --bind "$BUSY_BIN" /mnt/busy
+    mount --bind "$META" /mnt/meta
+fi
 if [ -f /root/.claude/.credentials.json ]; then
     touch /mnt/cred/.credentials.json && mount --bind /root/.claude/.credentials.json /mnt/cred/.credentials.json && mount -o remount,ro,bind /mnt/cred/.credentials.json
 fi
 if [ "$ARM" = "moskito" ] && [ -n "$MBIN" ] && [ -f "$MBIN" ]; then
     touch /mnt/mbin/moskito && mount --bind "$MBIN" /mnt/mbin/moskito && mount -o remount,ro,bind /mnt/mbin/moskito
 fi
+printf 'nameserver 10.0.2.3\n' > /mnt/resolv.conf
+mount --bind /mnt/resolv.conf /etc/resolv.conf && mount -o remount,ro,bind /etc/resolv.conf
 
 mount -t tmpfs -o size=1G tmpfs /root
-mkdir -p /root/.blood /root/.cache/blood /root/.local/share/claude /root/.local/bin /root/.claude /eval-bin /eval-busy /eval-meta /workspace
+mkdir -p /root/.blood /root/.cache/blood /root/.local/share/claude /root/.local/bin /root/.claude /eval-bin /workspace
+mount -t tmpfs -o size=4M tmpfs /eval-bin
 mount --bind /mnt/blood /root/.blood && mount -o remount,ro,bind /root/.blood
 mount -t overlay overlay -o "lowerdir=/mnt/cache_lo,upperdir=/mnt/ovl_u,workdir=/mnt/ovl_w" /root/.cache/blood
 mount --bind /mnt/claude /root/.local/share/claude && mount -o remount,ro,bind /root/.local/share/claude
-mount --bind /mnt/work /workspace && mount --bind /mnt/meta /eval-meta
-[ -d "$BUSY_BIN" ] && mount --bind /mnt/busy /eval-busy
+mount --bind /mnt/work /workspace
 if [ -f /mnt/cred/.credentials.json ]; then
     touch /root/.claude/.credentials.json && mount --bind /mnt/cred/.credentials.json /root/.claude/.credentials.json && mount -o remount,ro,bind /root/.claude/.credentials.json
 fi
 
-# Route blood builds/checks/tests through the optional `busy` and log wait time so timeouts exclude lane queueing.
-cat > /eval-bin/blood <<'EOF'
+if [ -n "$BUSY_BIN" ] && [ -x "$BUSY_BIN/busy" ]; then
+    mkdir -p /root/.eval-busy /root/.eval-meta
+    mount --bind /mnt/busy /root/.eval-busy
+    mount --bind /mnt/meta /root/.eval-meta
+    # Route blood builds/checks/tests through the optional `busy` and log wait time so timeouts exclude lane queueing.
+    cat > /eval-bin/blood <<'EOF'
 #!/bin/sh
 heavy=0
 for a in "$@"; do
     case "$a" in check|build|test|run|lint|bench|profile) heavy=1; break ;; esac
 done
-if [ "$heavy" = 1 ] && [ -x /eval-busy/busy ]; then
-    echo "S $$ $(date +%s%3N)" >> /eval-meta/busy_wait.log
-    exec /eval-busy/busy sh -c 'echo "D '"$$"' $(date +%s%3N)" >> /eval-meta/busy_wait.log; exec /root/.blood/bin/blood "$@"' _ "$@"
+if [ "$heavy" = 1 ] && [ -x /root/.eval-busy/busy ]; then
+    echo "S $$ $(date +%s%3N)" >> /root/.eval-meta/busy_wait.log
+    exec /root/.eval-busy/busy sh -c 'echo "D '"$$"' $(date +%s%3N)" >> /root/.eval-meta/busy_wait.log; exec /root/.blood/bin/blood "$@"' _ "$@"
 fi
 exec nice -n 15 /root/.blood/bin/blood "$@"
 EOF
+else
+    cat > /eval-bin/blood <<'EOF'
+#!/bin/sh
+exec nice -n 15 /root/.blood/bin/blood "$@"
+EOF
+fi
 chmod 755 /eval-bin/blood
 [ -x /usr/bin/clang-19 ] && ln -s /usr/bin/clang-19 /root/.local/bin/clang
 [ -x /usr/bin/ld.lld-19 ] && ln -s /usr/bin/ld.lld-19 /root/.local/bin/ld.lld
@@ -161,6 +179,16 @@ if [ -n "$HIDE" ]; then
     unset IFS
 fi
 umount -l /mnt/blood /mnt/cache_lo /mnt/claude /mnt/work /mnt/meta /mnt/busy /mnt/cred/.credentials.json /mnt/mbin/moskito /mnt 2>/dev/null || true
+ip link set lo up
+if [ -n "$NET_FDS" ]; then
+    NS_FD="${NET_FDS%%:*}"
+    GO_FD="${NET_FDS##*:}"
+    eval "echo ok >&$NS_FD"
+    eval "exec $NS_FD>&-"
+    eval "IFS= read -r _go <&$GO_FD"
+    eval "exec $GO_FD<&-"
+    [ "$_go" = "go" ]
+fi
 cd /workspace
 exec nice -n 15 "$@"
 '''
@@ -197,9 +225,19 @@ def scrub_json_line(line: str) -> str:
         return scrub(line)
 
 
+def _busy_bin() -> Path | None:
+    raw = os.environ.get("EVAL_BUSY_BIN", "").strip()
+    d = Path(raw) if raw else (SCRATCH_BIN if SCRATCH_BIN != Path("/nonexistent") else None)
+    if d is not None:
+        b = d / "busy"
+        if b.is_file() and os.access(b, os.X_OK):
+            return b
+    return None
+
+
 def run_blood(args: list[str], cwd: Path, timeout: int = 900) -> subprocess.CompletedProcess[str]:
-    b = SCRATCH_BIN / "busy"
-    prefix = [str(b)] if b.is_file() and os.access(b, os.X_OK) else []
+    b = _busy_bin()
+    prefix = [str(b)] if b is not None else ["nice", "-n", "15"]
     return subprocess.run(prefix + ["blood"] + args, cwd=str(cwd), text=True, capture_output=True, timeout=timeout)
 
 
@@ -241,6 +279,7 @@ def filter_sqlite_lock(lock_text: str) -> str:
 
 
 def seed_database(work_dir: Path, task_id: str) -> None:
+    task_id = STARTER_ALIAS.get(task_id, task_id)
     db_path = work_dir / "app.db"
     for suffix in ("", "-wal", "-shm", ".scratch"):
         Path(f"{db_path}{suffix}").unlink(missing_ok=True)
@@ -326,7 +365,7 @@ def prepare_workspace(task_id: str, arm: str, dest: Path, moskito_root: Path = R
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    task_dir = TASKS_DIR / task_id
+    task_dir = TASKS_DIR / STARTER_ALIAS.get(task_id, task_id)
     if arm == "plain":
         (dest / "workspace.blood").write_text(PLAIN_WORKSPACE)
         (dest / "app").mkdir()
@@ -356,26 +395,44 @@ def build_prompt(task_id: str, arm: str) -> str:
     return f"{(TASKS_DIR / task_id / 'prompt.md').read_text(encoding='utf-8').strip()}\n\n{TOOLS_NOTE[arm]}\n"
 
 
-def _busy_wait_s(log_path: Path) -> float:
+def _busy_wait_s(log_path: Path, now_ms: int | None = None) -> float:
     if not log_path.is_file():
         return 0.0
-    starts, total_ms = {}, 0
+    starts: dict[str, int] = {}
+    intervals: list[tuple[int, int]] = []
     for ln in log_path.read_text(errors="replace").splitlines():
         p = ln.split()
         if len(p) == 3 and p[2].isdigit():
             if p[0] == "S":
                 starts[p[1]] = int(p[2])
             elif p[0] == "D" and p[1] in starts:
-                total_ms += max(0, int(p[2]) - starts.pop(p[1]))
-    now_ms = int(time.time() * 1000)
-    for ts in starts.values():
-        total_ms += max(0, now_ms - ts)
+                s, e = starts.pop(p[1]), int(p[2])
+                if e > s:
+                    intervals.append((s, e))
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    for s in starts.values():
+        if now > s:
+            intervals.append((s, now))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    cur_s, cur_e = intervals[0]
+    total_ms = 0
+    for s, e in intervals[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total_ms += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total_ms += cur_e - cur_s
     return round(total_ms / 1000.0, 3)
 
 
 def _sandbox_env() -> dict[str, str]:
     env = {
         "HOME": "/root",
+        "SHELL": "/bin/bash",
         "PATH": "/eval-bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "MOSKITO_CACHE": "/tmp/moskito-cache",
         "TERM": "dumb",
@@ -388,30 +445,198 @@ def _sandbox_env() -> dict[str, str]:
     return env
 
 
-def build_sandbox_cmd(work_dir: Path, arm: str, meta_dir: Path, inner: list[str], moskito_bin: Path | None, hide: list[Path]) -> list[str]:
+def build_sandbox_cmd(work_dir: Path, arm: str, meta_dir: Path, inner: list[str], moskito_bin: Path | None, hide: list[Path], *, net_fds: tuple[int, int] | None = None) -> list[str]:
+    busy = _busy_bin()
     return [
-        "unshare", "--mount", "--pid", "--fork", "--mount-proc", "bash", "-c", SANDBOX_SH, "eval-sandbox",
+        "unshare", "--mount", "--pid", "--net", "--fork", "--mount-proc", "bash", "-c", SANDBOX_SH, "eval-sandbox",
         str(work_dir.resolve()), arm, str(moskito_bin.resolve()) if moskito_bin else "",
-        str(SCRATCH_BIN) if SCRATCH_BIN.is_dir() else "", str(meta_dir.resolve()),
-        ":".join(str(p.resolve()) for p in hide if p.exists()), *inner,
+        str(busy.parent.resolve()) if busy is not None else "", str(meta_dir.resolve()),
+        ":".join(str(p.resolve()) for p in hide if p.exists()),
+        f"{net_fds[0]}:{net_fds[1]}" if net_fds is not None else "", *inner,
     ]
 
 
+def _read_fd_timeout(fd: int, timeout_s: float) -> bytes:
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(fd, selectors.EVENT_READ)
+        return os.read(fd, 64) if sel.select(timeout=timeout_s) else b""
+    finally:
+        sel.close()
+
+
+class Sandbox:
+    """Runs a command in an isolated mount/PID/network namespace backed by slirp4netns."""
+
+    def __init__(
+        self,
+        work_dir: Path,
+        arm: str,
+        meta_dir: Path,
+        inner: list[str],
+        moskito_bin: Path | None,
+        hide: list[Path],
+        *,
+        stdin: Any = None,
+        stdout: Any = subprocess.PIPE,
+        stderr: Any = subprocess.PIPE,
+        bufsize: int = -1,
+    ):
+        self.proc: subprocess.Popen[str] | None = None
+        self.slirp: subprocess.Popen[Any] | None = None
+        self._exit_w: int | None = None
+        self._slirp_err: Any = None
+
+        ns_r, ns_w = os.pipe()
+        net_r, net_w = os.pipe()
+        ready_r, ready_w = os.pipe()
+        exit_r, exit_w = os.pipe()
+        try:
+            cmd = build_sandbox_cmd(work_dir, arm, meta_dir, inner, moskito_bin, hide, net_fds=(ns_w, net_r))
+            self.proc = subprocess.Popen(
+                cmd, stdin=stdin, stdout=stdout, stderr=stderr, env=_sandbox_env(),
+                text=True, bufsize=bufsize, start_new_session=True, pass_fds=(ns_w, net_r),
+            )
+            os.close(ns_w); ns_w = -1
+            os.close(net_r); net_r = -1
+            if _read_fd_timeout(ns_r, 30.0).strip() != b"ok":
+                err_hint = ""
+                if self.proc.stderr is not None and self.proc.poll() is not None:
+                    err_hint = f": {self.proc.stderr.read()[:300]}"
+                raise RuntimeError(f"sandbox failed before entering network namespace{err_hint}")
+            os.close(ns_r); ns_r = -1
+
+            self._slirp_err = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+            self.slirp = subprocess.Popen(
+                [
+                    SLIRP_BIN, "--configure", "--mtu=65520", "--disable-host-loopback",
+                    f"--ready-fd={ready_w}", f"--exit-fd={exit_r}", str(self.proc.pid), "tap0",
+                ],
+                pass_fds=(ready_w, exit_r), stdout=subprocess.DEVNULL, stderr=self._slirp_err,
+            )
+            os.close(ready_w); ready_w = -1
+            os.close(exit_r); exit_r = -1
+            self._exit_w = exit_w; exit_w = -1
+            if not _read_fd_timeout(ready_r, 30.0):
+                self._slirp_err.seek(0)
+                raise RuntimeError(f"slirp4netns failed to become ready: {self._slirp_err.read()[:300]}")
+            os.close(ready_r); ready_r = -1
+            os.write(net_w, b"go\n")
+            os.close(net_w); net_w = -1
+        except Exception:
+            for fd in (ns_r, ns_w, net_r, net_w, ready_r, ready_w, exit_r, exit_w):
+                if fd >= 0:
+                    try: os.close(fd)
+                    except OSError: pass
+            self.close()
+            raise
+
+    def __enter__(self) -> "Sandbox":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try: os.killpg(self.proc.pid, sig)
+                    except ProcessLookupError: break
+                    try: self.proc.wait(timeout=5); break
+                    except subprocess.TimeoutExpired: pass
+            for st in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if st is not None:
+                    try: st.close()
+                    except OSError: pass
+        if self._exit_w is not None:
+            try: os.close(self._exit_w)
+            except OSError: pass
+            self._exit_w = None
+        if self.slirp is not None:
+            if self.slirp.poll() is None:
+                try: self.slirp.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        try: self.slirp.send_signal(sig)
+                        except ProcessLookupError: break
+                        try: self.slirp.wait(timeout=3); break
+                        except subprocess.TimeoutExpired: pass
+            self.slirp = None
+        if self._slirp_err is not None:
+            self._slirp_err.close()
+            self._slirp_err = None
+
+
 def verify_isolation(work_dir: Path, arm: str, forbidden: list[Path], moskito_bin: Path | None, hide: list[Path]) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="iso-meta-") as mtmp:
-        lines = [
-            "set -u", 'echo "PWD=$(pwd)"', 'echo "BLOOD=$(blood --version 2>&1)"',
-            'echo "WHICH_BLOOD=$(command -v blood)"', 'echo "HAS_MOSKITO=$(command -v moskito 2>/dev/null || echo none)"',
-            'echo "AUTH=$(claude auth status 2>&1 | grep -c \\"loggedIn\\":\\ true || true)"',
-            *[f'if [ -e {shlex.quote(str(p))} ] || [ -r {shlex.quote(str(p))} ]; then echo "LEAK_{i}={p}"; else echo "BLOCKED_{i}={p}"; fi' for i, p in enumerate(forbidden)],
-        ]
-        res = subprocess.run(build_sandbox_cmd(work_dir, arm, Path(mtmp), ["bash", "-c", "\n".join(lines)], moskito_bin, hide), env=_sandbox_env(), text=True, capture_output=True, timeout=60)
-        leaks = [l for l in res.stdout.splitlines() if l.startswith("LEAK_")]
-        blocked = [l for l in res.stdout.splitlines() if l.startswith("BLOCKED_")]
-        kv = dict(l.split("=", 1) for l in res.stdout.splitlines() if "=" in l and not l.startswith(("LEAK_", "BLOCKED_")))
-        mok = (kv.get("HAS_MOSKITO") != "none") if arm == "moskito" else (kv.get("HAS_MOSKITO") == "none")
-        ok = res.returncode == 0 and not leaks and len(blocked) == len(forbidden) and kv.get("PWD") == "/workspace" and kv.get("WHICH_BLOOD") == "/eval-bin/blood" and "blood 0.0.25" in kv.get("BLOOD", "") and mok
-        return {"ok": ok, "leaks": leaks, "blocked": len(blocked), "expected": len(forbidden), "info": kv, "stderr": scrub(res.stderr)}
+    host_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    host_srv.bind(("127.0.0.1", 0))
+    host_srv.listen(5)
+    host_port = host_srv.getsockname()[1]
+    try:
+        with tempfile.TemporaryDirectory(prefix="iso-meta-") as mtmp:
+            lines = [
+                "set -u", 'echo "PWD=$(pwd)"', 'echo "SHELL=${SHELL:-}"', 'echo "BLOOD=$(blood --version 2>&1)"',
+                'echo "WHICH_BLOOD=$(command -v blood)"', 'echo "HAS_MOSKITO=$(command -v moskito 2>/dev/null || echo none)"',
+                'echo "AUTH=$(claude auth status 2>&1 | grep -c \\"loggedIn\\":\\ true || true)"',
+                'if [ -e /eval-busy ]; then echo "HAS_EVAL_BUSY=1"; else echo "HAS_EVAL_BUSY=0"; fi',
+                'if grep -q busy /eval-bin/blood; then echo "BLOOD_WRAPPER=busy"; else echo "BLOOD_WRAPPER=plain"; fi',
+                f'if curl --max-time 2 -sS http://127.0.0.1:{host_port}/ >/dev/null 2>&1; then echo "HOST_127=reachable"; else echo "HOST_127=blocked"; fi',
+                f'if curl --max-time 2 -sS http://10.0.2.2:{host_port}/ >/dev/null 2>&1; then echo "HOST_10022=reachable"; else echo "HOST_10022=blocked"; fi',
+                'echo "ANTHROPIC_HTTP=$(curl --max-time 15 -sS -o /dev/null -w \'%{http_code}\' https://api.anthropic.com/ || echo 000)"',
+                *[f'if [ -e {shlex.quote(str(p))} ] || [ -r {shlex.quote(str(p))} ]; then echo "LEAK_{i}={p}"; else echo "BLOCKED_{i}={p}"; fi' for i, p in enumerate(forbidden)],
+            ]
+            with Sandbox(work_dir, arm, Path(mtmp), ["bash", "-c", "\n".join(lines)], moskito_bin, hide) as sb:
+                assert sb.proc is not None
+                stdout, stderr = sb.proc.communicate(timeout=60)
+                rc = sb.proc.returncode
+    finally:
+        host_srv.close()
+    leaks = [l for l in stdout.splitlines() if l.startswith("LEAK_")]
+    blocked = [l for l in stdout.splitlines() if l.startswith("BLOCKED_")]
+    kv = dict(l.split("=", 1) for l in stdout.splitlines() if "=" in l and not l.startswith(("LEAK_", "BLOCKED_")))
+    mok = (kv.get("HAS_MOSKITO") != "none") if arm == "moskito" else (kv.get("HAS_MOSKITO") == "none")
+    busy_ok = (kv.get("HAS_EVAL_BUSY") == "0" and kv.get("BLOOD_WRAPPER") == "plain") if _busy_bin() is None else (kv.get("BLOOD_WRAPPER") == "busy")
+    code_s = kv.get("ANTHROPIC_HTTP", "")
+    net_ok = kv.get("HOST_127") == "blocked" and kv.get("HOST_10022") == "blocked" and code_s.isdigit() and 100 <= int(code_s) <= 599
+    ok = (
+        rc == 0 and not leaks and len(blocked) == len(forbidden)
+        and kv.get("PWD") == "/workspace" and kv.get("SHELL") == "/bin/bash"
+        and kv.get("WHICH_BLOOD") == "/eval-bin/blood" and "blood 0.0.25" in kv.get("BLOOD", "")
+        and mok and busy_ok and net_ok
+    )
+    return {"ok": ok, "leaks": leaks, "blocked": len(blocked), "expected": len(forbidden), "info": kv, "stderr": scrub(stderr)}
+
+
+def verify_concurrent_ports(work_a: Path, work_b: Path, hide: list[Path], port: int = 18080) -> dict[str, Any]:
+    """Verify two sandboxes can listen on the same localhost port simultaneously and reach only their own server."""
+    py = (
+        "import http.server, sys, threading, urllib.request\n"
+        "tok, port = sys.argv[1], int(sys.argv[2])\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200); self.end_headers(); self.wfile.write(tok.encode())\n"
+        "    def log_message(self, *a): pass\n"
+        "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+        "t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()\n"
+        "print('READY', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "body = urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=5).read().decode()\n"
+        "print(f'GOT={body}', flush=True)\n"
+        "srv.shutdown(); srv.server_close()\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="iso-net-a-") as ma, tempfile.TemporaryDirectory(prefix="iso-net-b-") as mb:
+        with (
+            Sandbox(work_a, "plain", Path(ma), ["python3", "-c", py, "sandbox-a", str(port)], None, hide, stdin=subprocess.PIPE, bufsize=1) as sa,
+            Sandbox(work_b, "plain", Path(mb), ["python3", "-c", py, "sandbox-b", str(port)], None, hide, stdin=subprocess.PIPE, bufsize=1) as sb,
+        ):
+            assert sa.proc is not None and sb.proc is not None
+            assert sa.proc.stdout is not None and sb.proc.stdout is not None
+            ra, rb = sa.proc.stdout.readline().strip(), sb.proc.stdout.readline().strip()
+            oa, ea = sa.proc.communicate("go\n", timeout=15)
+            ob, eb = sb.proc.communicate("go\n", timeout=15)
+            ok = ra == "READY" and rb == "READY" and oa.strip() == "GOT=sandbox-a" and ob.strip() == "GOT=sandbox-b" and sa.proc.returncode == 0 and sb.proc.returncode == 0
+            return {"ok": ok, "a": (ra, oa.strip(), ea.strip()), "b": (rb, ob.strip(), eb.strip())}
 
 
 def run_claude(work_dir: Path, arm: str, prompt: str, model: str, timeout_s: int, max_turns: int, transcript_path: Path, moskito_bin: Path | None, hide: list[Path]) -> dict[str, Any]:
@@ -425,50 +650,47 @@ def run_claude(work_dir: Path, arm: str, prompt: str, model: str, timeout_s: int
     stderr_path = transcript_path.with_suffix(".stderr.log")
     with tempfile.TemporaryDirectory(prefix="eval-meta-") as mtmp:
         meta, busy_log = Path(mtmp), Path(mtmp) / "busy_wait.log"
-        t0, timed_out, turn_limit, seen_msgs = time.monotonic(), False, False, set()
+        t0, timed_out, turn_limit, seen_msgs, exit_code = time.monotonic(), False, False, set(), -1
         with open(transcript_path, "w", encoding="utf-8") as tf, open(stderr_path, "w", encoding="utf-8") as ef:
-            proc = subprocess.Popen(build_sandbox_cmd(work_dir, arm, meta, inner, moskito_bin, hide), stdout=subprocess.PIPE, stderr=ef, env=_sandbox_env(), text=True, bufsize=1, start_new_session=True)
-            assert proc.stdout is not None
-            sel = selectors.DefaultSelector()
-            sel.register(proc.stdout, selectors.EVENT_READ)
-            try:
-                while True:
-                    active_s = (time.monotonic() - t0) - _busy_wait_s(busy_log)
-                    if active_s >= timeout_s:
-                        timed_out = True
-                        break
-                    if sel.select(timeout=min(1.0, max(0.1, timeout_s - active_s))):
-                        line = proc.stdout.readline()
-                        if line == "":
+            with Sandbox(work_dir, arm, meta, inner, moskito_bin, hide, stdout=subprocess.PIPE, stderr=ef, bufsize=1) as sb:
+                proc = sb.proc
+                assert proc is not None and proc.stdout is not None
+                sel = selectors.DefaultSelector()
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                try:
+                    while True:
+                        active_s = (time.monotonic() - t0) - _busy_wait_s(busy_log)
+                        if active_s >= timeout_s:
+                            timed_out = True
                             break
-                        tf.write(scrub_json_line(line)); tf.flush()
-                        try:
-                            evt = json.loads(line)
-                            if isinstance(evt, dict) and evt.get("type") == "assistant":
-                                mid = (evt.get("message") or {}).get("id") or f"anon-{len(seen_msgs)}"
-                                seen_msgs.add(mid)
-                                if max_turns > 0 and len(seen_msgs) > max_turns:
-                                    turn_limit = True
-                                    break
-                        except json.JSONDecodeError:
-                            pass
-                    elif proc.poll() is not None:
-                        for tail in proc.stdout:
-                            tf.write(scrub_json_line(tail))
-                        tf.flush()
-                        break
-            finally:
-                sel.close()
-                if timed_out or turn_limit or proc.poll() is None:
-                    for sig in (signal.SIGTERM, signal.SIGKILL):
-                        try: os.killpg(proc.pid, sig)
-                        except ProcessLookupError: break
-                        try: proc.wait(timeout=5); break
-                        except subprocess.TimeoutExpired: pass
+                        if sel.select(timeout=min(1.0, max(0.1, timeout_s - active_s))):
+                            line = proc.stdout.readline()
+                            if line == "":
+                                break
+                            tf.write(scrub_json_line(line)); tf.flush()
+                            try:
+                                evt = json.loads(line)
+                                if isinstance(evt, dict) and evt.get("type") == "assistant":
+                                    mid = (evt.get("message") or {}).get("id") or f"anon-{len(seen_msgs)}"
+                                    seen_msgs.add(mid)
+                                    if max_turns > 0 and len(seen_msgs) > max_turns:
+                                        turn_limit = True
+                                        break
+                            except json.JSONDecodeError:
+                                pass
+                        elif proc.poll() is not None:
+                            for tail in proc.stdout:
+                                tf.write(scrub_json_line(tail))
+                            tf.flush()
+                            break
+                finally:
+                    sel.close()
+            if sb.proc is not None and sb.proc.returncode is not None:
+                exit_code = sb.proc.returncode
         busy_s, raw_s = _busy_wait_s(busy_log), time.monotonic() - t0
     err_text = scrub(stderr_path.read_text(encoding="utf-8", errors="replace"))
     stderr_path.write_text(err_text, encoding="utf-8")
-    return {"exit_code": proc.returncode if proc.returncode is not None else -1, "wall_time_s": round(max(0.0, raw_s - busy_s), 2), "busy_wait_s": round(busy_s, 2), "timed_out": timed_out, "turn_limit_exceeded": turn_limit, "stderr": err_text}
+    return {"exit_code": exit_code, "wall_time_s": round(max(0.0, raw_s - busy_s), 2), "busy_wait_s": round(busy_s, 2), "timed_out": timed_out, "turn_limit_exceeded": turn_limit, "stderr": err_text}
 
 
 def parse_transcript(path: Path) -> dict[str, Any]:
@@ -594,7 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     pr = sub.add_parser("run")
     for k, d, kw in [
-        ("--tasks", "crud,add_field,fix_bug,review_change", {}), ("--arms", "plain,moskito", {}), ("--trials", 5, {"type": int}),
+        ("--tasks", "crud,add_field,fix_bug,review_change,add_action", {}), ("--arms", "plain,moskito", {}), ("--trials", 5, {"type": int}),
         ("--model", "claude-haiku-5-5", {}), ("--concurrency", 1, {"type": int, "choices": [1, 2]}),
         ("--timeout-s", None, {"type": int}), ("--max-turns", None, {"type": int}), ("--infra-retries", 1, {"type": int}),
         ("--moskito-root", str(REPO_ROOT), {}), ("--moskito-bin", None, {}), ("--out-dir", str(EVALS_DIR / "results" / "latest"), {}),
@@ -624,6 +846,11 @@ def main(argv: list[str] | None = None) -> int:
                 res = verify_isolation(w, arm, forb, mbin if arm == "moskito" else None, [mroot, EVALS_DIR])
                 print(f"[{arm}] ok={res['ok']} blocked={res['blocked']}/{res['expected']} info={res['info']}")
                 ok_all = ok_all and bool(res["ok"])
+        with tempfile.TemporaryDirectory(prefix="iso-net-") as tmp:
+            wa, wb = Path(tmp) / "a", Path(tmp) / "b"; wa.mkdir(); wb.mkdir()
+            net_res = verify_concurrent_ports(wa, wb, [mroot, EVALS_DIR])
+            print(f"[concurrent-ports] ok={net_res['ok']} a={net_res['a']} b={net_res['b']}")
+            ok_all = ok_all and bool(net_res["ok"])
         return 0 if ok_all else 1
 
     out_dir = Path(args.out_dir).resolve(); out_dir.mkdir(parents=True, exist_ok=True)

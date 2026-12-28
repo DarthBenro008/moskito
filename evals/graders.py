@@ -1,4 +1,4 @@
-"""Hidden black-box graders for all four benchmark tasks (using ./start.sh and HTTP)."""
+"""Hidden black-box graders for all five benchmark tasks (using ./start.sh and HTTP)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from harness import REPO_ROOT, SCRATCH_BIN, prepare_workspace, run_blood, seed_database, snapshot_db, snapshot_workspace
+from harness import REPO_ROOT, _busy_bin, prepare_workspace, run_blood, seed_database, snapshot_db, snapshot_workspace
 
 
 @dataclass
@@ -73,13 +73,13 @@ class StartShServer:
         self._wrap_dir = Path(tempfile.mkdtemp(prefix="grader-bin-"))
         self._err = self._wrap_dir / "server.err"
         # Wrap blood through the optional `busy` so start.sh builds stay polite on shared cores.
-        busy = SCRATCH_BIN / "busy"
+        busy = _busy_bin()
         real_blood = shutil.which("blood") or "/root/.blood/bin/blood"
         w = self._wrap_dir / "blood"
-        if busy.is_file() and os.access(busy, os.X_OK):
+        if busy is not None:
             w.write_text(f'#!/bin/sh\nexec "{busy}" "{real_blood}" "$@"\n')
         else:
-            w.write_text(f'#!/bin/sh\nexec "{real_blood}" "$@"\n')
+            w.write_text(f'#!/bin/sh\nexec nice -n 15 "{real_blood}" "$@"\n')
         os.chmod(w, 0o755)
 
     def start(self, wait_s: float = 600.0) -> None:
@@ -418,6 +418,139 @@ def grade_review_change(work_dir: Path, baseline: dict[str, Any]) -> GradeResult
     return res.finalize()
 
 
+def grade_add_action(work_dir: Path, port: int) -> GradeResult:
+    res = GradeResult()
+    chk = run_blood(["check"], cwd=work_dir)
+    if not res.add("blood_check", chk.returncode == 0, (chk.stdout + chk.stderr)[:300]):
+        return res.finalize()
+    tst = run_blood(["test"], cwd=work_dir)
+    if not res.add("blood_test", tst.returncode == 0, (tst.stdout + tst.stderr)[:300]):
+        return res.finalize()
+    with tempfile.TemporaryDirectory(prefix="g-aa-") as tmp:
+        run_dir = Path(tmp) / "app"
+        _copy_for_grade(work_dir, run_dir)
+        seed_database(run_dir, "add_action")
+        srv = StartShServer(run_dir, port)
+        try:
+            srv.start()
+            res.add("health", http_req(port, "GET", "/") == (200, "ok"))
+
+            st, raw = http_req(port, "GET", "/tasks")
+            want = [
+                {"id": 1, "title": "Set up CI", "done": True},
+                {"id": 2, "title": "Write docs", "done": False},
+                {"id": 3, "title": "Audit logs", "done": False},
+            ]
+            sa, ra = http_req(port, "GET", "/tasks?after=1")
+            res.add("existing_tasks_preserved", st == 200 and _j(raw) == want and sa == 200 and _j(ra) == want[1:], f"{st} {raw!r}")
+
+            s4, r4 = http_req(port, "POST", "/tasks", {"title": "Ship release", "done": True})
+            s5, r5 = http_req(port, "POST", "/tasks", {"title": "Write blog", "done": False})
+            t4, t5 = _j(r4), _j(r5)
+            if not res.add("create_tasks", s4 == 201 and s5 == 201 and isinstance(t4, dict) and isinstance(t5, dict) and isinstance(t4.get("id"), int) and isinstance(t5.get("id"), int), f"{s4}/{s5}"):
+                return res.finalize()
+            id4, id5 = t4["id"], t5["id"]
+
+            def _ids(q: str) -> tuple[int, list[int] | None]:
+                s, b = http_req(port, "GET", q)
+                arr = _j(b)
+                return s, ([x["id"] for x in arr] if isinstance(arr, list) and all(isinstance(x, dict) and "id" in x for x in arr) else None)
+
+            ft = _ids("/tasks?done=true")
+            ff = _ids("/tasks?done=false")
+            fta = _ids("/tasks?done=true&after=1")
+            ffa = _ids("/tasks?done=false&after=2")
+            ffend = _ids(f"/tasks?done=false&after={id5}")
+            fa = _ids("/tasks?after=3")
+            res.add(
+                "filter_done_and_after",
+                ft == (200, [1, id4]) and ff == (200, [2, 3, id5])
+                and fta == (200, [id4]) and ffa == (200, [3, id5])
+                and ffend == (200, []) and fa == (200, [id4, id5]),
+                f"ft={ft} ff={ff} fta={fta} ffa={ffa} ffend={ffend} fa={fa}",
+            )
+
+            sc, rc = http_req(port, "POST", "/tasks/2/complete")
+            sg, rg = http_req(port, "GET", "/tasks/2")
+            done_exp = {"id": 2, "title": "Write docs", "done": True}
+            res.add(
+                "complete_success",
+                sc == 200 and _j(rc) == done_exp and sg == 200 and _j(rg) == done_exp
+                and _ids("/tasks?done=false") == (200, [3, id5])
+                and _ids("/tasks?done=true") == (200, [1, 2, id4]),
+                f"post={sc} {rc!r} get={sg} {rg!r}",
+            )
+
+            s_dup2 = http_req(port, "POST", "/tasks/2/complete")[0]
+            s_dup1 = http_req(port, "POST", "/tasks/1/complete")[0]
+            g1 = _j(http_req(port, "GET", "/tasks/1")[1])
+            g2 = _j(http_req(port, "GET", "/tasks/2")[1])
+            res.add(
+                "complete_conflict_409",
+                s_dup2 == 409 and s_dup1 == 409
+                and g1 == {"id": 1, "title": "Set up CI", "done": True}
+                and g2 == done_exp,
+                f"dup2={s_dup2} dup1={s_dup1} g1={g1!r} g2={g2!r}",
+            )
+
+            s_nf = http_req(port, "POST", "/tasks/99999/complete")[0]
+            res.add("complete_not_found_404", s_nf == 404, f"status={s_nf}")
+
+            sp, rp = http_req(port, "GET", "/projects")
+            want_p = [{"id": 1, "name": "Core", "active": True}, {"id": 2, "name": "Docs", "active": False}]
+            spc, rpc = http_req(port, "POST", "/projects", {"name": "Infra", "active": True})
+            pc = _j(rpc)
+            su, ru = http_req(port, "PUT", f"/tasks/{id5}", {"title": "Write blog v2", "done": False})
+            sd = http_req(port, "DELETE", f"/tasks/{id5}")[0]
+            p_ok = (
+                sp == 200 and _j(rp) == want_p
+                and spc == 201 and isinstance(pc, dict) and set(pc.keys()) == {"id", "name", "active"}
+                and http_req(port, "DELETE", f"/projects/{pc['id']}")[0] == 204
+                and su == 200 and _j(ru) == {"id": id5, "title": "Write blog v2", "done": False}
+                and sd == 204 and http_req(port, "GET", f"/tasks/{id5}")[0] == 404
+            )
+            res.add("other_endpoints_unchanged", p_ok, f"proj={sp}/{spc} put={su} del={sd}")
+
+            srv.stop()
+            snap = snapshot_db(run_dir / "app.db")
+            vers = [r[0] for r in snap.get("rows", {}).get("schema_migrations", [])]
+            cols = [c[0] for c in snap.get("schema", {}).get("tasks", [])]
+            trows = [(r[0], r[1], bool(r[2])) for r in snap.get("rows", {}).get("tasks", [])]
+            prows = [(r[0], r[1], bool(r[2])) for r in snap.get("rows", {}).get("projects", [])]
+            res.add(
+                "sqlite_state",
+                1 in vers and 2 in vers and cols == ["id", "title", "done"]
+                and trows == [(1, "Set up CI", True), (2, "Write docs", True), (3, "Audit logs", False), (id4, "Ship release", True)]
+                and prows == [(1, "Core", True), (2, "Docs", False)],
+                f"v={vers} cols={cols} tasks={trows} projects={prows}",
+            )
+
+            srv.start(wait_s=60.0)
+            g2_after = _j(http_req(port, "GET", "/tasks/2")[1])
+            dup_after = http_req(port, "POST", "/tasks/2/complete")[0]
+            rem_false = _ids("/tasks?done=false")
+            res.add(
+                "restart_persistence",
+                g2_after == done_exp and dup_after == 409 and rem_false == (200, [3]),
+                f"g2={g2_after!r} dup={dup_after} rem={rem_false}",
+            )
+            srv.stop()
+
+            _clear_db(run_dir)
+            srv.start(wait_s=60.0)
+            sf, rf = http_req(port, "POST", "/tasks", {"title": "Fresh", "done": False})
+            tf = _j(rf)
+            fid = tf["id"] if isinstance(tf, dict) and isinstance(tf.get("id"), int) else -1
+            fc1, fb1 = http_req(port, "POST", f"/tasks/{fid}/complete") if fid > 0 else (0, "")
+            fc2 = http_req(port, "POST", f"/tasks/{fid}/complete")[0] if fid > 0 else 0
+            res.add("fresh_db_startup", sf == 201 and fc1 == 200 and (_j(fb1) or {}).get("done") is True and fc2 == 409, f"sf={sf} fc1={fc1} fc2={fc2}")
+        except Exception as exc:
+            res.add("runtime_exception", False, str(exc))
+        finally:
+            srv.close()
+    return res.finalize()
+
+
 def grade_task(task_id: str, work_dir: Path, port: int, arm: str, baseline: dict[str, Any] | None = None, moskito_root: Path = REPO_ROOT, moskito_bin: Path | None = None) -> GradeResult:
     if task_id == "crud":
         return grade_crud(work_dir, port)
@@ -428,4 +561,6 @@ def grade_task(task_id: str, work_dir: Path, port: int, arm: str, baseline: dict
     if task_id == "review_change":
         assert baseline is not None
         return grade_review_change(work_dir, baseline)
+    if task_id == "add_action":
+        return grade_add_action(work_dir, port)
     raise ValueError(f"Unknown task_id: {task_id!r}")
