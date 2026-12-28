@@ -6,6 +6,7 @@ Package {
         Dep { name: "moskito.db", caps: [.Clock] }
         Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

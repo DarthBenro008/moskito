@@ -1,7 +1,5 @@
 namespace moskito.cli
 
-struct Field { name: str, ty: str, sql_type: str, sample: str, changed: str }
-
 fn validate(name: str) fails { Usage } {
     let keywords = " as fn if in is all for let mut pub try copy else enum fail fork from impl loop move priv prop race self test type view break catch const defer fails layer match needs quote recur scope trait where while assert bundle extern linear region return struct default ensures provide service continue errdefer requires namespace shareable true false "
     let valid = !name.is_empty() && name.len() <= 63 && !keywords.contains(" $name ")
@@ -12,30 +10,82 @@ fn validate(name: str) fails { Usage } {
     if !valid { fail Usage { message: "Invalid name '$name'. Use 1-63 lowercase ASCII letters, digits or underscores, starting with a letter. Avoid Blood keywords." } }
 }
 
-fn fields(args: Vec<str>) -> Vec<Field> fails { Usage } {
+/// `base` is the Blood type without `Option`. `table` is set for a reference to another resource.
+struct Field {
+    name: str, base: str, sql_type: str, table: str = "", optional: bool = false, unique: bool = false, filter: bool = true,
+    /// Whether the fixture of `table` itself creates rows.
+    nested: bool = false,
+    ty: str,
+}
+
+fn Field.ddl(f: Field) -> str {
+    let s = f.sql_type.clone()
+    if !f.optional { s.push(" NOT NULL") }
+    if f.unique { s.push(" UNIQUE") }
+    if f.table != "" { s.push(" REFERENCES ${quoted(f.table)}(id)") }
+    s
+}
+
+/// An expression for a test value. `s` is a sequence, so values differ between rows.
+fn Field.sample(f: Field) -> str {
+    let v = if f.table != "" { "${api_name(f.table)}.insert(${api_name(f.table)}.fixture(mut s)${if f.nested { "?" } else { "" }})?.id" } else {
+        match f.base { "str" => "s.text(\"${f.name}\")", "bool" => "true", "f64" => "s.next().to_f64()", _ => "s.next()" }
+    }
+    if f.optional { ".Some($v)" } else { v }
+}
+
+/// `author` for the column `author_id`.
+fn relation(f: Field) -> str { f.name[..f.name.len() - 3].clone() }
+
+fn api_name(name: str) -> str { std.text.ascii_upper_str(name[0..1].clone()).concat(name[1..name.len()].clone()) }
+
+/// Each argument is `name:type`, with `?` after the type for a value that may be missing and
+/// `:unique` at the end for one that may not repeat. A type can be one of `resources`.
+fn fields(args: Vec<str>, resources: Vec<str> = []) -> Vec<Field> fails { Usage } {
     let result = Vec.new<Field>()
-    let names: Vec<str> = ["id"]
+    let names: Vec<str> = ["id", "after"]
     for arg in args {
         let parts = arg.split(":")
-        let message = "Invalid '$arg'. Use field:string, text, bool, int or float."
-        if parts.len() != 2 { fail Usage { message } }
+        let message = "Invalid '$arg'. Use field:type, field:type? or field:type:unique with string, text, bool, int, float or an existing resource${if resources.is_empty() { "" } else { " (${std.text.join(resources, ", ")})" }}."
+        if parts.len() < 2 || parts.len() > 3 || (parts.len() == 3 && parts[2] != "unique") { fail Usage { message } }
         let name = parts[0].clone()
         validate(name)?
-        if names.contains(name) { fail Usage { message: "Duplicate field '$name'. Use distinct names and omit the generated id." } }
-        names.push(name.clone())
-        let (ty, sql_type, sample, changed) = match parts[1] {
-            "string" | "text" => ("str", "TEXT", "\"sample\"", "\"changed\""),
-            "bool" => ("bool", "BOOLEAN", "true", "false"),
-            "int" => ("i64", "BIGINT", "42", "43"),
-            "float" => ("f64", "DOUBLE PRECISION", "1.5", "2.5"),
-            _ => fail Usage { message },
+        let optional = parts[1].ends_with("?")
+        let kind = if optional { parts[1][..parts[1].len() - 1].clone() } else { parts[1].clone() }
+        let table = ""
+        let (base, sql_type) = match kind {
+            "string" | "text" => ("str", "TEXT"),
+            "bool" => ("bool", "BOOLEAN"),
+            "int" => ("i64", "BIGINT"),
+            "float" => ("f64", "DOUBLE PRECISION"),
+            _ => {
+                if !resources.contains(kind) { fail Usage { message } }
+                if " list get create update remove ".contains(" $name ") { fail Usage { message: "'$name' is already an operation. Choose another name for the reference." } }
+                table = kind.clone()
+                name.push("_id")
+                ("i64", "BIGINT")
+            },
         }
-        result.push(Field { name, ty, sql_type, sample, changed })
+        if names.contains(name) { fail Usage { message: "'$name' is taken. Use distinct names. 'id' and 'after' are reserved." } }
+        names.push(name.clone())
+        let ty = if optional { "Option<$base>" } else { base.clone() }
+        result.push(Field { name, base: base.clone(), sql_type: sql_type.clone(), table, optional, unique: parts.len() == 3, filter: kind != "text" && kind != "float", ty })
     }
     result
 }
 
-fn resource(mut p: Plan, name: str, fs: Vec<Field>) needs { std.sys.Fs } fails { Usage, Refusal, std.sys.IoError } {
+/// Resources in this project that others can refer to.
+fn resources() -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for file in std.sys.Fs.list("app") ?? [] {
+        let name = file.name.replace(".blood", "")
+        if (try validate(name)).is_ok() && (std.sys.Fs.read_text("app/$name.blood") ?? "").contains("fn ${api_name(name)}.insert(") { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+fn resource(mut p: Plan, name: str, move fs: Vec<Field>) needs { std.sys.Fs } fails { Usage, Refusal, std.sys.IoError } {
     validate(name)?
     let reserved: Vec<str> = ["main", "health", "root", "database", "schema_migrations", "tests", "vec", "option", "result", "self"]
     if reserved.contains(name) || name.starts_with("sqlite_") || name.ends_with("_tests") || name.ends_with("_spec") {
@@ -55,11 +105,14 @@ fn resource(mut p: Plan, name: str, fs: Vec<Field>) needs { std.sys.Fs } fails {
             }
         }
     }
-    let api = std.text.ascii_upper_str(name[0..1].clone()).concat(name[1..name.len()].clone())
+    let api = api_name(name)
     let source = "app/$name.blood"
     let spec = "app/${name}_tests.blood"
     let conflicts = Vec.new<str>()
     for path in [source.clone(), spec.clone()] { if present(path)? { conflicts.push(path.clone()) } }
+    for f in mut fs {
+        if f.table != "" { f.nested = (std.sys.Fs.read_text("app/${f.table}_tests.blood") ?? "").contains(".Input needs { sql.Db }") }
+    }
     p.original = read(MAIN)?
     if p.original.contains("fn $name(") || p.original.contains("path: \"/$name\"") { conflicts.push(MAIN.clone()) }
     if !conflicts.is_empty() {

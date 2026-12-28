@@ -102,10 +102,10 @@ for name, api in [("posts", "app.Posts"), ("ratings", "app.Ratings")]:
         assert x["service"] == api and x["path"].split("/")[1] == name, x
         assert set(x["effects"]["reads"] + x["effects"]["writes"]) == {name}, x
         assert all(t is None or t in (api + ".Input", api + ".Output", "Vec<" + api + ".Output>") for t in (x["input"], x["output"])), x
-assert {e["name"]: e["status"] for e in r["posts.get"]["errors"]} == {"app.Database": 500, "std.NotFound": 404}
+assert {e["name"]: e["status"] for e in r["posts.get"]["errors"]} == {"app.Database.Conflict": 409, "app.Database.Unavailable": 503, "app.Database.Failed": 500, "std.NotFound": 404}
 assert {e["name"]: e["status"] for e in r["teams.notes.show"]["errors"]} == {"app.Refusal.Locked": 423, "app.Refusal.Gone": 410}'
 run 0 inspect posts.create
-has 'title: str'; has 'published: bool'; has 'handler app.Posts.Sql app/posts.blood:'; has 'test    app.posts CRUD app/posts_tests.blood:3'
+has 'title: str'; has 'published: bool'; has 'handler app.Posts.Sql app/posts.blood:'; has 'test    app.posts CRUD app/posts_tests.blood:8'
 run 0 inspect ratings --json
 cp "$dir/out" "$dir/ratings.json"
 json 't = {t["name"]: t for t in d["data"]["types"]}
@@ -161,6 +161,7 @@ run 2 api
 
 # Every reported GET route answers as described.
 blood build app.main --dev -o "$dir/server"
+"$dir/server" db migrate
 "$dir/server" & pid=$!
 curl -fs --retry 10 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$PORT/"
 python3 -I - "$dir" <<'PY'

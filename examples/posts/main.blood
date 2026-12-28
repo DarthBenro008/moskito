@@ -1,29 +1,57 @@
 namespace posts
 
-/// `posts migrate` applies migrations. `posts` serves. `moskito inspect` here describes it.
-/// Uses PostgreSQL when `DATABASE_URL` is set, otherwise the SQLite file `posts.db`.
-pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+/// From the environment or `.env`. Every problem is reported at once, and secrets never are.
+@derive(config.Config)
+struct Settings {
+    @config.Config(env: "PORT") port: u16 = 8080,
+    /// PostgreSQL. Without it, the SQLite file `posts.db`.
+    @config.Config(env: "DATABASE_URL") database_url: Option<std.Redacted<str>>,
+}
+
+/// `posts` serves. `posts db plan` and `posts db migrate` manage the schema.
+pub fn main() -> u8 fails { sql.Error, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let cmd = std.sys.Env.arg(0) ?? "serve"
-        if std.sys.Env.var("DATABASE_URL") is .Some(url) {
-            let pool = sql.pg.Pool.open_url(url)?
-            defer pool.close()
-            provide { sql.pg.Pooled(pool) } { run(cmd)? }
-        } else {
-            provide { sql.sqlite.Open("posts.db", .{}) } { run(cmd)? }
+        try { run()? } catch {
+            config.Error { issues } => stop("${config.Error { issues }}"),
+            moskito.db.NotCurrent { pending, modified } => stop("${moskito.db.NotCurrent { pending, modified }}"),
+            std.sys.IoError { path, kind } => stop("Cannot open $path: $kind"),
+            sql.Error.Connection => stop("Cannot reach the database."),
+            e => fail e,
         }
-        0
     }
 }
 
-fn run(cmd: str) needs { std.sys.Host, sql.Db, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
-    if cmd == "migrate" {
-        let n = moskito.db.migrate(migrations(sql.Db.dialect()))?
-        std.sys.Stdio.write_out("applied $n\n")?
-    } else {
-        provide {
-            moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
-            moskito.StrictParams(Posts.Http.contract()), moskito.web.Stack(.{})
-        } { moskito.serve(8080, Posts.Http.contract(), .{})? }
+fn stop(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1 }
+
+fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { config.Error, std.sys.IoError, http.RouteConflict, sql.Error, moskito.db.NotCurrent } {
+    let settings = config.Loader.new().with_dotenv_file(".env", true).with_env_keys(["PORT", "DATABASE_URL"]).decode<Settings>()?
+    let args = std.os.args()
+    let db = args.get_cloned(0) == .Some("db")
+    if settings.database_url is .Some(url) {
+        let pool = sql.pg.Pool.open_url(url.expose())?
+        defer pool.close()
+        return provide { sql.pg.Pooled(pool) } {
+            if db { provide { moskito.db.ScratchDb } { moskito.db.command(args.slice(1, args.len()), migrations(.Postgres))? } } else { serve(settings.port)?; 0 }
+        }
     }
+    if db {
+        defer std.sys.Fs.remove(SCRATCH) ?? ()
+        return provide { sql.sqlite.Open(SCRATCH, .{}) } { provide { moskito.db.ScratchDb } {
+            provide { sql.sqlite.Open(FILE, .{}) } { moskito.db.command(args.slice(1, args.len()), migrations(.Sqlite))? }
+        } }
+    }
+    provide { sql.sqlite.Open(FILE, .{}) } { serve(settings.port)? }
+    0
+}
+
+const FILE: str = "posts.db"
+/// Pending migrations are tried out here before they touch the real database.
+const SCRATCH: str = "posts.db.scratch"
+
+fn serve(port: u16) needs { std.sys.Host, sql.Db, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error, moskito.db.NotCurrent } {
+    moskito.db.ensure_current(migrations(sql.Db.dialect()))?
+    provide {
+        moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
+        moskito.StrictParams(Posts.Http.contract()), moskito.web.Stack(.{})
+    } { moskito.serve(port, Posts.Http.contract(), .{})? }
 }

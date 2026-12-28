@@ -4,8 +4,8 @@ const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
-    for file in ["package", "moskito", "serve"] {
-        p.add("$name/moskito/$file.blood", read("$root/moskito/$file.blood")?)
+    for file in ["moskito/package", "moskito/moskito", "moskito/serve", "web/package", "web/web"] {
+        p.add("$name/$file.blood", read("$root/$file.blood")?)
     }
     // The copied source is MIT licensed, so its notice travels with it.
     p.add("$name/moskito/LICENSE", read("$root/LICENSE")?)
@@ -20,16 +20,24 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
         selected.push("    LockedDep {$entry    }\n")
     }
     p.add("$name/package.lock", selected.concat("  ]\n}\n"))
+    p.add("$name/.gitignore", ".env\n*.db*\n")
+    let pg = db == "postgres"
     let members = ""
     let grant = ""
     let deps = ""
     let errors = ""
-    let start = "serve(port)?"
+    let setting = ""
+    let start = "    serve(settings.port)?\n    0"
+    let migrations = ""
     let setup = ""
-    let shared = ""
+    let uncaught = ""
+    let copy = if db == "none" { "Copy, " } else { "" }
+    let arms = ""
     let needs_db = ""
     if db != "none" {
-        p.add("$name/db/db.blood", read("$root/db/db.blood")?)
+        for file in ["db", "command", "diff", "plan", "risk", "schema", "testing"] {
+            p.add("$name/db/$file.blood", read("$root/db/$file.blood")?)
+        }
         // The checkout's db test dependencies would pull in both drivers.
         p.add("$name/db/package.blood", r#"Package {
     name: "moskito.db"
@@ -37,8 +45,8 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
 }
 "#)
+        p.add("$name/app/database.blood", DATABASE.clone())
         members = ", \"db\""
-        let pg = db == "postgres"
         let driver = if pg { "pg" } else { "sqlite" }
         let impl_name = if pg { "pg" } else { "bsqlite" }
         let caps = if pg { "[.Clock, .Fs, .Net, .Random]" } else { "[.Clock, .Fs, .Stdio]" }
@@ -46,33 +54,27 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
         deps = "\n        Dep { name: \"moskito.db\", caps: [.Clock] }
         Dep { name: \"sql\", source: .Blood, caps: [.Clock] }
         Dep { name: \"sql.$driver\", source: .Blood, caps: $caps }"
-        errors = ", sql.Error"
+        errors = ", sql.Error, moskito.db.NotCurrent"
         needs_db = ", sql.Db"
-        start = if pg { r#"let .Some(url) = std.sys.Env.var("DATABASE_URL") else {
-            std.sys.Stdio.eprintln("Set DATABASE_URL to a PostgreSQL URL.")
-            return 1
-        }
-        let pool = sql.pg.Pool.open_url(url)?
-        defer pool.close()
-        provide { sql.pg.Pooled(pool) } { serve(port)? }"# } else {
-            "provide { sql.sqlite.Open(\"$name.db\", .{}) } { serve(port)? }"
-        }
-        shared = "@derive(Copy)
-struct Database {}
-impl http.Status for Database { fn status(_e: Self) -> u16 { 500 } }
-
+        uncaught = ", sql.Error"
+        arms = r#"
+            moskito.db.NotCurrent { pending, modified } => stop("${moskito.db.NotCurrent { pending, modified }}"),
+            sql.Error.Connection => stop("Cannot reach the database."),"#
+        setting = if pg { "\n    @config.Config(env: \"DATABASE_URL\") database_url: std.Redacted<str>," }
+            else { "\n    @config.Config(env: \"DATABASE_PATH\") database_path: str = \"$name.db\"," }
+        start = if pg { PG_START } else { SQLITE_START }
+        migrations = "
 fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
     [
         // moskito:migrations
     ]
 }
-
 "
-        setup = "let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?
+        setup = "moskito.db.ensure_current(migrations(sql.Db.dialect()))?
     "
     }
     p.add("$name/workspace.blood", "Workspace {
-    members: [\"app\", \"moskito\"$members]
+    members: [\"app\", \"moskito\", \"web\"$members]
     grants: [
         Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }
         Grant { via: [\"http\", \"tls\"], caps: [.Fs] }
@@ -85,10 +87,13 @@ fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
     entry: \"app.main\"
     deps: [
         Dep { name: \"moskito\", caps: $HTTP_CAPS }
-        Dep { name: \"http\", source: .Blood, caps: $HTTP_CAPS }$deps
+        Dep { name: \"moskito.web\", caps: $WEB_CAPS }
+        Dep { name: \"http\", source: .Blood, caps: $HTTP_CAPS }
+        Dep { name: \"config\", source: .Blood, caps: [.Env, .Fs] }$deps
     ]
 }
 ")
+    let keys = if db == "none" { "\"PORT\"" } else if pg { "\"PORT\", \"DATABASE_URL\"" } else { "\"PORT\", \"DATABASE_PATH\"" }
     p.add("$name/$MAIN", "namespace app
 
 @derive(http.Api)
@@ -104,24 +109,36 @@ layer Root.Live: Root needs {
     fn health() -> str { \"ok\" }
     // moskito:handlers
 }
+$migrations
+/// From the environment or `.env`. Every problem is reported at once, and secrets never are.
+@derive(${copy}config.Config)
+struct Settings {
+    @config.Config(env: \"PORT\") port: u16 = 8080,$setting
+}
 
-${shared}pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict$errors } {
+pub fn main() -> u8 fails { http.RouteConflict$uncaught } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let port = std.num.parse_u64(std.sys.Env.var(\"PORT\") ?? \"8080\") ?? 0
-        if port == 0 || port > 65535 {
-            std.sys.Stdio.eprintln(\"Set PORT to 1..65535.\")
-            return 1
+        try { run()? } catch {
+            config.Error { issues } => stop(\"$${config.Error { issues }}\"),
+            std.sys.IoError { path, kind } => stop(\"Cannot open $$path: $$kind\"),$arms
+            e => fail e,
         }
-        $start
-        0
     }
 }
 
-fn serve(port: u64) needs { std.sys.Host, std.tasks.Tasks$needs_db } fails { std.sys.IoError, http.RouteConflict$errors } {
+fn stop(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1 }
+
+fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { config.Error, std.sys.IoError, http.RouteConflict$errors } {
+    let settings = config.Loader.new().with_dotenv_file(\".env\", true).with_env_keys([$keys]).decode<Settings>()?
+$start
+}
+
+fn serve(port: u16) needs { std.sys.Host, std.tasks.Tasks$needs_db } fails { std.sys.IoError, http.RouteConflict$errors } {
     ${setup}provide {
+        moskito.web.Log.Stderr, moskito.web.Ids,
         // moskito:layers
-        Root.Live, Root.Http.App, moskito.StrictParams(Root.Http.contract())
-    } { moskito.serve(port.to_u16(), Root.Http.contract(), .{})? }
+        Root.Live, Root.Http.App, moskito.StrictParams(Root.Http.contract()), moskito.web.Stack(.{})
+    } { moskito.serve(port, Root.Http.contract(), .{})? }
 }
 
 test \"health\" {
@@ -129,3 +146,55 @@ test \"health\" {
 }
 ")
 }
+
+const WEB_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+
+const PG_START: str = r#"    let pool = sql.pg.Pool.open_url(settings.database_url.expose())?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let args = std.os.args()
+        if args.get_cloned(0) == .Some("db") {
+            return provide { moskito.db.ScratchDb } { moskito.db.command(args.slice(1, args.len()), migrations(.Postgres))? }
+        }
+        serve(settings.port)?
+    }
+    0"#
+
+const SQLITE_START: str = r#"    let args = std.os.args()
+    if args.get_cloned(0) == .Some("db") {
+        // Pending migrations are tried out here before they touch the real database.
+        let scratch = settings.database_path.concat(".scratch")
+        defer std.sys.Fs.remove(scratch) ?? ()
+        return provide { sql.sqlite.Open(scratch, .{}) } { provide { moskito.db.ScratchDb } {
+            provide { sql.sqlite.Open(settings.database_path, .{}) } { moskito.db.command(args.slice(1, args.len()), migrations(.Sqlite))? }
+        } }
+    }
+    provide { sql.sqlite.Open(settings.database_path, .{}) } { serve(settings.port)? }
+    0"#
+
+const DATABASE: str = r#"namespace app
+
+/// What a client learns when a query fails. `stored` logs the cause.
+@derive(Copy)
+enum Database {
+    /// A duplicate value, or a reference to a row that does not exist.
+    Conflict,
+    Unavailable,
+    Failed,
+}
+
+impl http.Status for Database {
+    fn status(e: Self) -> u16 { match e { .Conflict => 409, .Unavailable => 503, .Failed => 500 } }
+}
+
+fn stored<T>(move r: Result<T, sql.Error>) -> T needs { moskito.web.Log, moskito.web.RequestId, std.sys.Clock } fails { Database } {
+    let e = match move r { .Ok(value) => return value, .Err(e) => e }
+    let kind = match e {
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => Database.Conflict,
+        .Connection | .Busy | .Timeout => Database.Unavailable,
+        _ => Database.Failed,
+    }
+    if !(kind is .Conflict) { moskito.web.log("error", "query failed", [("cause", "$e")]) }
+    fail kind
+}
+"#

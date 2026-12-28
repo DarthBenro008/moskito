@@ -1,13 +1,20 @@
 namespace moskito.cli
 
+fn joined(xs: Vec<Field>, sep: str, f: |Field| -> str from { f }) -> str { std.text.join([f(x) for x in xs], sep) }
+
+fn quoted(name: str) -> str { "\\\"$name\\\"" }
+
+fn bound(name: str) -> str { r#"${"#.concat(name).concat("}") }
+
+/// Exact matches on these make useful list filters.
+fn filters(fs: Vec<Field>) -> Vec<Field> { [f.clone() for f in fs if f.filter] }
+
 fn template(name: str, api: str, fs: Vec<Field>, version: u64) -> str {
-    let members = std.text.join(["${f.name}: ${f.ty}" for f in fs], ", ")
-    let copy_attr = if members.contains(": str") { "" } else { "Copy, " }
-    let columns = std.text.join(["\\\"${f.name}\\\"" for f in fs], ", ")
-    let values = std.text.join([r#"${input."#.concat(f.name).concat("}") for f in fs], ", ")
-    let assignments = std.text.join(["\\\"${f.name}\\\" = ".concat(r#"${input."#).concat(f.name).concat("}") for f in fs], ", ")
-    let ddl = std.text.join(["\\\"${f.name}\\\" ${f.sql_type} NOT NULL" for f in fs], ", ")
-    let mapping = std.text.join(["${f.name}: r.${f.name}".concat(if f.ty == "str" { ".clone()" } else { "" }) for f in fs], ", ")
+    let members = joined(fs, ", ", |f| "${f.name}: ${f.ty}")
+    let columns = joined(fs, ", ", |f| quoted(f.name))
+    let indexes = joined([f.clone() for f in fs if f.table != ""], "", |f| " CREATE INDEX ${quoted("${name}_${f.name}")} ON ${quoted(name)}(${quoted(f.name)});")
+    let some = filters(fs)
+    let one = [f.clone() for f in fs if f.table != ""]
     r#"namespace app
 
 @derive(COPYsql.Row)
@@ -25,15 +32,15 @@ fn SERVICE.Row.public(r: SERVICE.Row) -> SERVICE.Output {
 
 @derive(http.Api)
 service SERVICE {
-    /// Up to 100 rows in id order. For the next page, pass the last id as `after`.
+    /// Up to 100 rows in id order. For the next page, pass the last id as `after`.FILTER_DOC
     @moskito.effects(reads: "RESOURCE")
     @http.get(path: "/")
-    fn list(after: Option<i64>) -> Vec<SERVICE.Output> fails { Database }
+    fn list(after: Option<i64>FILTER_PARAMS) -> Vec<SERVICE.Output> fails { Database }
 
     @moskito.effects(reads: "RESOURCE")
     @http.get(path: "/{id}")
     fn get(id: i64) -> SERVICE.Output fails { std.NotFound, Database }
-
+RELATED_API
     @moskito.effects(writes: "RESOURCE")
     @http.post(path: "/", status: 201)
     @http.body(input)
@@ -49,81 +56,123 @@ service SERVICE {
     fn remove(id: i64) fails { std.NotFound, Database }
 }
 
-layer SERVICE.Sql: SERVICE needs { sql.Db } {
-    fn list(after: Option<i64>) -> Vec<SERVICE.Output> fails { Database } {
-        let rows = sql"SELECT id, COLUMNS FROM \"RESOURCE\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<SERVICE.Row>() ?? fail Database {}
+layer SERVICE.Sql: SERVICE needs { sql.Db, moskito.web.Log, moskito.web.RequestId, std.sys.Clock } {
+    fn list(after: Option<i64>FILTER_PARAMS) -> Vec<SERVICE.Output> fails { Database } {
+        // A filter that was not given drops out.
+        let filter = sql.where_all([
+            sql.opt(after, |x| sql.gt(sql.ident("id"), x)),FILTER_TERMS
+        ])
+        let rows = stored(try sql"SELECT id, COLUMNS FROM \"RESOURCE\" $filter ORDER BY id LIMIT 100".query_as<SERVICE.Row>())?
         [r.public() for r in rows]
     }
 
     fn get(id: i64) -> SERVICE.Output fails { std.NotFound, Database } {
-        let found = sql"SELECT id, COLUMNS FROM \"RESOURCE\" WHERE id = $id".query_opt<SERVICE.Row>() ?? fail Database {}
+        let found = stored(try sql"SELECT id, COLUMNS FROM \"RESOURCE\" WHERE id = $id".query_opt<SERVICE.Row>())?
         let .Some(row) = found else { fail std.NotFound {} }
         row.public()
     }
-
-    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database } {
-        let row = sql"INSERT INTO \"RESOURCE\"(COLUMNS) VALUES(VALUES_BOUND) RETURNING id, COLUMNS".returning_one<SERVICE.Row>() ?? fail Database {}
-        row.public()
-    }
+RELATED_SQL
+    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database } { stored(try SERVICE.insert(input))?.public() }
 
     fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { std.NotFound, Database } {
-        let found = sql"UPDATE \"RESOURCE\" SET ASSIGNMENTS WHERE id = $id RETURNING id, COLUMNS".returning_opt<SERVICE.Row>() ?? fail Database {}
+        let found = stored(try sql"UPDATE \"RESOURCE\" SET ASSIGNMENTS WHERE id = $id RETURNING id, COLUMNS".returning_opt<SERVICE.Row>())?
         let .Some(row) = found else { fail std.NotFound {} }
         row.public()
     }
 
     fn remove(id: i64) fails { std.NotFound, Database } {
-        let count = sql"DELETE FROM \"RESOURCE\" WHERE id = $id".exec() ?? fail Database {}
-        if count == 0 { fail std.NotFound {} }
+        if stored(try sql"DELETE FROM \"RESOURCE\" WHERE id = $id".exec())? == 0 { fail std.NotFound {} }
     }
+}
+
+fn SERVICE.insert(input: SERVICE.Input) -> SERVICE.Row needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO \"RESOURCE\"(COLUMNS) VALUES(VALUES_BOUND) RETURNING id, COLUMNS".returning_one<SERVICE.Row>()?
 }
 
 fn SERVICE.migration(dialect: sql.Dialect) -> sql.Migration {
     sql.Migration {
         version: VERSION,
         name: "create_RESOURCE",
-        up: "CREATE TABLE \"RESOURCE\"(id ${moskito.db.generated_key(dialect)}, DDL);",
+        up: "CREATE TABLE \"RESOURCE\"(id ${moskito.db.generated_key(dialect)}, DDL);INDEXES",
     }
 }
 "#
-    .replace("COPY", copy_attr).replace("SERVICE", api).replace("RESOURCE", name)
-    .replace("MEMBERS", members).replace("COLUMNS", columns).replace("VALUES_BOUND", values)
-    .replace("ASSIGNMENTS", assignments).replace("DDL", ddl).replace("MAPPING", mapping).replace("VERSION", "$version")
+    .replace("RELATED_API", joined(one, "", |f| r#"
+    /// The row that `FIELD` refers to.
+    @moskito.effects(reads: "RESOURCE TABLE")
+    @http.get(path: "/{id}/RELATION")
+    fn RELATION(id: i64) -> PARENT.Output fails { std.NotFound, Database }
+"#.replace("FIELD", f.name).replace("RELATION", relation(f)).replace("PARENT", api_name(f.table)).replace("TABLE", f.table)))
+    .replace("RELATED_SQL", joined(one, "", |f| r#"
+    fn RELATION(id: i64) -> PARENT.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"SELECT parent.* FROM \"TABLE\" parent JOIN \"RESOURCE\" child ON child.\"FIELD\" = parent.id WHERE child.id = $id".query_opt<PARENT.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+"#.replace("FIELD", f.name).replace("RELATION", relation(f)).replace("PARENT", api_name(f.table)).replace("TABLE", f.table)))
+    .replace("FILTER_DOC", if some.is_empty() { "" } else { " The others keep equal values only." })
+    .replace("FILTER_PARAMS", joined(some, "", |f| ", ${f.name}: Option<${f.base}>"))
+    .replace("FILTER_TERMS", joined(some, "", |f| "\n            sql.opt(${f.name}, |x| sql.eq(sql.ident(\"${f.name}\"), x)),"))
+    .replace("COPY", if fs.find_index({ f => f.base == "str" }).is_some() { "" } else { "Copy, " })
+    .replace("SERVICE", api).replace("RESOURCE", name).replace("MEMBERS", members).replace("COLUMNS", columns)
+    .replace("VALUES_BOUND", joined(fs, ", ", |f| bound("input.${f.name}")))
+    .replace("ASSIGNMENTS", joined(fs, ", ", |f| "${quoted(f.name)} = ".concat(bound("input.${f.name}"))))
+    .replace("DDL", joined(fs, ", ", |f| "${quoted(f.name)} ${f.ddl()}"))
+    .replace("INDEXES", indexes)
+    .replace("MAPPING", joined(fs, ", ", |f| "${f.name}: r.${f.name}${if f.base == "str" { ".clone()" } else { "" }}"))
+    .replace("VERSION", "$version")
 }
 
 fn tests(name: str, api: str, fs: Vec<Field>, pg: bool) -> str {
-    let sample = std.text.join(["${f.name}: ${f.sample}" for f in fs], ", ")
-    let changed = std.text.join(["${f.name}: ${f.changed}" for f in fs], ", ")
-    let same = std.text.join(["updated.${f.name} == ${f.changed}" for f in fs], " && ")
-    let tag = if pg { "@tag(\"postgres\")\n" } else { "" }
-    let setup = if pg { r#"provide { std.sys.Host } {
+    let some = filters(fs)
+    let one = [f.clone() for f in fs if f.table != ""]
+    let unique = fs.find_index({ f => f.unique }).is_some()
+    let outer = if pg { r#"provide { std.sys.Host } {
         let .Some(url) = std.sys.Env.var("TEST_DATABASE_URL") else {
-            std.sys.Stdio.eprintln("Set TEST_DATABASE_URL to a disposable database, or pass --skip-tag postgres.")
+            std.sys.Stdio.eprintln("Set TEST_DATABASE_URL to a disposable database whose name ends in _test, or pass --skip-tag postgres.")
             assert false
             return
         }
-        assert url.split("?")[0].ends_with("_test")
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } {
-            let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?"# } else {
-        "provide { std.sys.Clock.Live } {\n        provide { sql.sqlite.MemoryWith(.{}) } {\n            let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?"
-    }
+        provide { sql.pg.Pooled(pool) } {"# } else { "provide { std.sys.Host } {
+        provide { sql.sqlite.MemoryWith(.{}) } {" }
+    let related = joined(one, "", |f| "
+                assert ${if f.optional { "Option.Some(api.${relation(f)}(made.id)?.id)" } else { "api.${relation(f)}(made.id)?.id" }} == made.${f.name}")
+    let taken = if unique { "
+                assert (try api.create(input)) is .Err(http.ClientError.Response { status: 409, .. })" } else { "" }
+    let picked = joined(some, "", |f| ", ${if f.optional { "made.${f.name}" } else { ".Some(made.${f.name})" }}")
+    let fail_mark = if one.is_empty() { "" } else { "?" }
+    let nothing = ", .None".repeat(some.len())
+    let flips = joined([f.clone() for f in fs if f.base == "bool"], "", |f| "
+                other.${f.name} = ${if f.optional { ".Some(false)" } else { "false" }}")
     "namespace app
 
-${tag}test \"$name CRUD\" {
-    assert $api.Http.contract().endpoints.len() == 5
-    $setup
-            provide { $api.Sql, $api.Http.App, http.Call.Loopback } {
+/// A valid input that differs from the previous one.${if one.is_empty() { "" } else { " It creates the rows it refers to." }}
+fn $api.fixture(mut s: moskito.db.Sequence) -> $api.Input ${if one.is_empty() { "" } else { "needs { sql.Db } fails { sql.Error } " }}{
+    $api.Input { ${joined(fs, ", ", |f| "${f.name}: ${f.sample()}")} }
+}
+
+${if pg { "@tag(\"postgres\")\n" } else { "" }}test \"$name CRUD\" {
+    $outer
+            // Everything below happens in a transaction that is rolled back.
+            provide { moskito.db.TestDb(migrations(sql.Db.dialect())), moskito.web.Log.Stderr, moskito.web.Ids } {
+                provide { $api.Sql, $api.Http.App, http.Call.Loopback } {
                 let api = $api.Http.Client { base: \"http://local\" }
-                let made = api.create($api.Input { $sample })?
-                let _ = api.update(made.id, $api.Input { $changed })?
+                let s = moskito.db.Sequence {}
+                let input = $api.fixture(mut s)$fail_mark
+                let made = api.create(input)?$taken$related
+                let other = $api.fixture(mut s)$fail_mark$flips
+                let last = api.create(other)?
+                assert [r.id for r in api.list(.None$picked)?] == [made.id${if some.is_empty() { ", last.id" } else { "" }}]
+                assert [r.id for r in api.list(.Some(made.id)$nothing)?] == [last.id]
+                api.remove(last.id)?
+                let _ = api.update(made.id, other)?
                 let updated = api.get(made.id)?
-                assert $same
-                assert api.list(.Some(made.id - 1))?[0].id == made.id
-                assert api.list(.Some(made.id))?.is_empty()
+                assert ${joined(fs, " && ", |f| "updated.${f.name} == other.${f.name}")}
                 api.remove(made.id)?
                 assert (try api.get(made.id)) is .Err(http.ClientError.Response { status: 404, .. })
+                }
             }
         }
     }

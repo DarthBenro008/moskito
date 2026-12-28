@@ -1,26 +1,47 @@
 # Moskito CLI
 
-With Blood 0.0.25, from the Moskito checkout, build the executable and tell it where to find the local packages.
+Install it with [`install.sh`](../install.sh), then:
 
 ```sh
-export MOSKITO_ROOT=$PWD
-blood build moskito.cli.main --release -o "$HOME/.local/bin/moskito"
-cd /tmp
-moskito new blog
-cd blog
-moskito generate resource posts title:string body:text published:bool --dry-run
-moskito generate resource posts title:string body:text published:bool
+moskito new blog && cd blog
+moskito generate resource users email:string:unique name:string
+moskito generate resource posts title:string body:text author:users published:bool --dry-run
+moskito generate resource posts title:string body:text author:users published:bool
 blood check && blood lint && blood test
+blood run app.main -- db plan       # what the migrations would do, and how risky it is
+blood run app.main -- db migrate
 PORT=8000 blood run app.main
 ```
 
 `new` accepts `--moskito <checkout>`, defaulting to `MOSKITO_ROOT`, then the checkout that `install.sh` built from, then the current directory. Blood path dependencies must belong to the workspace. Until Moskito is published, new projects get a source snapshot of the required packages and the matching Blood dependencies from the checkout's lockfile. The copied `moskito/LICENSE` is Moskito's MIT notice. Commit these with the app. Updating the checkout does not update a generated project.
 
-- `--db sqlite` (default) uses a local file named after the project.
-- `--db postgres` needs `DATABASE_URL` at startup. Generated database tests need `TEST_DATABASE_URL`, a disposable database ending in `_test`. Without one, run `blood test --skip-tag postgres`.
+- `--db sqlite` (default) uses the file `DATABASE_PATH`, named after the project unless set.
+- `--db postgres` needs `DATABASE_URL`. Generated database tests need `TEST_DATABASE_URL`, a disposable database ending in `_test`. Without one, run `blood test --skip-tag postgres`.
 - `--db none` serves HTTP without a driver. It refuses persistent resource generation.
 
-Every app answers `GET /` on loopback. The server applies migrations before listening. Resource names are literal paths and table names. Use lowercase ASCII names starting with a letter and containing only letters, digits and underscores, up to 63 bytes. Fields support `string`, `text`, `bool`, `int` and `float`. The primary key `id` is automatic. GET on the collection returns up to 100 rows in ID order. Pass the last ID as `?after=` for the next page. POST creates a row. GET, PUT (full replacement) and DELETE take an ID in the path.
+Every app answers `GET /` on loopback, and comes with request IDs, one JSON log line per request and security headers ([`moskito.web`](../web/web.blood)). `Settings` in `app/main.blood` holds its configuration, read from the environment or `.env` with Blood's `config` package: a wrong value stops the server with a message that names the setting and never prints a secret.
+
+A server never changes the schema. With migrations pending it refuses to start and names them. `db plan` and `db migrate` are part of the app, so a deployed binary can run them too ([details](../db/README.md)).
+
+## Resources
+
+`moskito generate resource <name> <field>...` writes `app/<name>.blood`, its tests, and a migration. Each field is `name:type`:
+
+| Type | Blood | Filter |
+| --- | --- | --- |
+| `string`, `text` | `str` | `string` only |
+| `int`, `float`, `bool` | `i64`, `f64`, `bool` | not `float` |
+| an existing resource, such as `author:users` | `author_id: i64` | yes |
+
+Add `?` for a value that may be missing (`bio:text?`) and `:unique` for one that may not repeat (`email:string:unique`).
+
+- `GET` on the collection returns up to 100 rows in ID order. Pass the last ID as `?after=` for the next page. The filters above match exact values: `?author_id=3&published=true`.
+- `POST` creates a row. `GET`, `PUT` (full replacement) and `DELETE` take an ID in the path.
+- A reference is a foreign key with an index. It adds `GET /posts/{id}/author`, one query with a join. A missing author, a duplicate of a unique value and deleting a row still referred to are all 409.
+- A failed query is logged with its cause and the request ID. The client gets only 409, 500 or 503.
+- Tests use `Posts.fixture`, which gives different valid values on each call and creates the rows it refers to. Each test runs in a transaction that is rolled back.
+
+Resource names are literal paths and table names. Use lowercase ASCII names starting with a letter and containing only letters, digits and underscores, up to 63 bytes. The primary key `id` is automatic.
 
 Generate from the workspace root. Keep the five indented `// moskito:` lines in `app/main.blood`. They mark routes, service dependencies, handlers, migrations and layers. Migration versions count existing `.migration(_dialect)` registrations in that file. Keep them in order. Review versions when adding manual migrations or merging branches.
 
@@ -65,4 +86,4 @@ A change is **breaking** when a client that worked before can fail or silently g
 
 ## Tests
 
-Run `cli/smoke.sh` for SQLite, `cli/smoke.sh none` for HTTP only, or set `DATABASE_URL` to an empty disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/inspect_smoke.sh` checks `inspect` against a running app (needs `python3`).
+Run `cli/smoke.sh` for SQLite, `cli/smoke.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/inspect_smoke.sh` checks `inspect` against a running app (needs `python3`).

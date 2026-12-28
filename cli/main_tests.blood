@@ -14,6 +14,10 @@ test "fields require a unique name and a supported type" {
     assert (try fields(["x:date"])).is_err()
     assert (try fields(["x:int:bool"])).is_err()
     assert (try fields(["x);:text"])).is_err()
+    let fs = fields(["author:users", "editor:users?", "slug:string:unique"], ["users"])?
+    assert fs[0].name == "author_id" && fs[0].ddl() == "BIGINT NOT NULL REFERENCES \\\"users\\\"(id)"
+    assert fs[1].ty == "Option<i64>" && fs[2].ddl() == "TEXT NOT NULL UNIQUE"
+    for bad in ["author:people", "get:users", "slug:string:uniqe", "slug::unique", "after:int"] { assert (try fields([bad.clone()], ["users"])).is_err() }
 }
 
 fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {

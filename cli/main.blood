@@ -70,11 +70,12 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
             std.sys.Fs.create_dir(words[1])?
             std.sys.Fs.create_dir("${words[1]}/app")?
             std.sys.Fs.create_dir("${words[1]}/moskito")?
+            std.sys.Fs.create_dir("${words[1]}/web")?
             if db != "none" { std.sys.Fs.create_dir("${words[1]}/db")? }
         }
     } else if words.len() >= 4 && words[0] == "generate" && words[1] == "resource" {
-        let fs = fields(words.slice(3, words.len()))?
-        resource(mut p, words[2], fs)?
+        let fs = fields(words.slice(3, words.len()), resources())?
+        resource(mut p, words[2], move fs)?
         if !p.report.dry_run {
             let fd = std.sys.Fs.open("app/package.blood", .Read)?
             defer std.sys.Fs.close(move fd) ?? ()

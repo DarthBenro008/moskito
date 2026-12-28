@@ -18,7 +18,14 @@ expect() { # status, body text, curl arguments
     [ "${got##*
 }" = "$want" ] && case $got in *"$text"*) ;; *) false ;; esac
 }
-"$bin" migrate
+# It refuses to serve an outdated database, and says what to run.
+if "$bin" 2> "$dir/err"; then exit 1; fi
+grep 'Pending migrations: 1 create_posts.*db migrate' "$dir/err"
+"$bin" db plan
+"$bin" db migrate
+[ ! -e posts.db.scratch ]
+if PORT=high "$bin" 2> "$dir/err"; then exit 1; fi
+grep PORT "$dir/err"
 start
 expect 201 '"id":1' -d '{"title":"First","body":"Hello","published":true}' "$base/posts"
 expect 409 Conflict -d '{"title":"First","body":"Again","published":true}' "$base/posts"
