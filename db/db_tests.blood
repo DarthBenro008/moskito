@@ -1,0 +1,83 @@
+namespace moskito.db
+
+fn pending(dialect: sql.Dialect) -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "create_items", up: "CREATE TABLE db_items(id ${generated_key(dialect)}, body TEXT NOT NULL)" },
+        sql.Migration { version: 2, name: "seed", up: "INSERT INTO db_items(body) VALUES('a'), ('b')" },
+    ]
+}
+
+fn reset() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TABLE IF EXISTS schema_migrations; DROP TABLE IF EXISTS db_items")?
+}
+
+fn check_applied_once() needs { sql.Db } fails { sql.Error } {
+    assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 2
+    assert sql.scalar<i64>("SELECT count(*) FROM db_items", [])? == 2
+    assert sql.scalar<i64>("SELECT max(id) FROM db_items", [])? == 2
+}
+
+/// Four threads start together through `apply`. Exactly one may do the work and none may fail.
+@inline
+fn race(apply: || -> Result<u64, sql.Error> from { apply }) needs { std.tasks.Tasks } {
+    let ready = std.sync.Latch.new(4)
+    let total: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<u64, sql.Error>, std.tasks.NoError>>()
+        for _ in 0..4 {
+            let t = fork {
+                ready.count_down()
+                let _ = ready.wait_timeout(std.time.seconds(5))
+                apply()
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            let applied = t.join_ok()
+            total += applied.unwrap_or(100) // A failed migrator breaks the total.
+        }
+    }
+    assert total == 2
+}
+
+fn exercise() needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    let all = pending(sql.Db.dialect())
+    reset()?
+    race(|| { try migrate(all) })
+    check_applied_once()?
+    assert migrate(all)? == 0
+
+    reset()?
+    let broken = sql.Migration { version: 3, name: "broken", up: "INSERT INTO db_absent(id) VALUES(1)" }
+    assert (try migrate([all[0].clone(), all[1].clone(), broken])) is .Err(_)
+    assert migrate(all)? == 2 // The failure left no tables behind.
+    check_applied_once()?
+}
+
+test "one of several SQLite migrators applies, on one pool or many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("moskito-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shared = std.r#test.TempDir.join(dir, "shared.db")?
+        let separate = std.r#test.TempDir.join(dir, "separate.db")?
+        provide { sql.sqlite.Open(shared, .{}) } { exercise()? }
+        race(|| {
+            try { provide { sql.sqlite.Open(separate.clone(), .{}) } { .Ok(migrate(pending(.Sqlite))?) } } catch { e => .Err(e) }
+        })
+        provide { sql.sqlite.Open(separate, .{}) } { check_applied_once()? }
+    }
+}
+
+@tag("postgres")
+test "one of several PostgreSQL migrators applies, with one connection or many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Its own database, because the posts tests also reset `schema_migrations`.
+        let url = std.sys.Env.var("TEST_DB_DATABASE_URL") ?? "postgres://postgres:moskito@127.0.0.1:55432/moskito_db_test"
+        assert url.split("?")[0].ends_with("_test")
+        for max_size in [8u64, 1] {
+            let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: pg.Config.from_url(url)?, max_size, acquire_timeout_ms: 5000 })?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { exercise()? }
+        }
+    }
+}

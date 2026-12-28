@@ -57,13 +57,11 @@ layer Posts.Sql: Posts needs { sql.Db } {
 
 fn Row.public(r: Row) -> Post { Post { id: r.id, title: r.title.clone(), body: r.body.clone(), published: r.published } }
 
-/// The only dialect difference in this app is how a generated key is spelled.
 fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration> {
-    let key = if dialect is .Postgres { "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY" } else { "INTEGER PRIMARY KEY" }
     [sql.Migration {
         version: 1,
         name: "create_posts",
-        up: "CREATE TABLE posts(id $key, title TEXT NOT NULL, body TEXT NOT NULL, published BOOLEAN NOT NULL);
+        up: "CREATE TABLE posts(id ${moskito.db.generated_key(dialect)}, title TEXT NOT NULL, body TEXT NOT NULL, published BOOLEAN NOT NULL);
 CREATE TABLE titles(title TEXT PRIMARY KEY, post_id BIGINT NOT NULL REFERENCES posts(id));",
     }]
 }

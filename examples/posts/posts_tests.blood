@@ -40,7 +40,7 @@ test "posts on postgres" {
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
             sql.exec_script("DROP TABLE IF EXISTS titles, posts, schema_migrations")?
-            assert sql.migrate(migrations(.Postgres))? == 1
+            assert moskito.db.migrate(migrations(.Postgres))? == 1
             behaves()?
         }
     }

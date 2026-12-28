@@ -1,0 +1,28 @@
+/// Database helpers over Blood's `sql` package.
+namespace moskito.db
+
+/// Column type of a database-generated `i64` primary key, for use in migrations.
+pub fn generated_key(dialect: sql.Dialect) -> str {
+    if dialect is .Sqlite { "INTEGER PRIMARY KEY" } else { "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY" }
+}
+
+/// Any fixed number works, as long as every process migrating one database uses the same.
+const LOCK_KEY: i64 = 7885648377716961024
+
+/// `sql.migrate`, safe to call from several processes at once, such as replicas starting together.
+/// One applies the pending migrations while the others wait and then find nothing to do.
+///
+/// All pending migrations share one transaction, so they apply together or not at all. The lock
+/// belongs to that transaction and cannot outlive a crash. Waiting longer than the pool's or
+/// SQLite's busy timeout fails with `sql.Error`.
+pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    // SQLite needs no extra lock: `tx_write` starts with BEGIN IMMEDIATE.
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            if sql.Db.dialect() is .Postgres {
+                let _ = sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock($LOCK_KEY) AS locked) s".scalar<i64>()?
+            }
+            sql.migrate(migrations)?
+        }
+    })?
+}

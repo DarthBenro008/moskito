@@ -6,6 +6,14 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 
 [Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood)
 
+| Package | What it adds |
+| --- | --- |
+| [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, route and effect inspection |
+| [`moskito.db`](db/db.blood) | Migrations that are safe when replicas start together, portable generated keys |
+| [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
+
+Each package is separate. An application compiles only what it uses.
+
 ```sh
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
 blood run posts.main -- inspect     # routes, inputs, errors and declared effects as JSON
@@ -17,8 +25,9 @@ Start a disposable PostgreSQL with:
 ```sh
 docker run -d --name moskito-pg -e POSTGRES_PASSWORD=moskito -e POSTGRES_DB=moskito_test \
   -p 127.0.0.1:55432:5432 postgres:17-alpine
+docker exec moskito-pg createdb -U postgres moskito_db_test   # once it accepts connections
 ```
 
-The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@127.0.0.1:55432/moskito_test` by default. The database name must end in `_test`, because the test drops its `posts`, `titles` and `schema_migrations` tables.
+The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@127.0.0.1:55432/moskito_test` by default. The database name must end in `_test`, because the test drops its `posts`, `titles` and `schema_migrations` tables. The migration tests drop tables in a second database, `moskito_db_test`, or the one named by `TEST_DB_DATABASE_URL`.
 
 Created in [T3 Code](https://t3.codes).

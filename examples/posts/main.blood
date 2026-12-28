@@ -22,7 +22,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
 
 fn run(cmd: str) needs { std.sys.Host, sql.Db, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     if cmd == "migrate" {
-        let n = sql.migrate(migrations(sql.Db.dialect()))?
+        let n = moskito.db.migrate(migrations(sql.Db.dialect()))?
         std.sys.Stdio.write_out("applied $n\n")?
     } else {
         provide { Posts.Sql, Posts.Http.App, moskito.StrictParams(Posts.Http.contract()) } { moskito.serve(8080, Posts.Http.contract(), .{})? }
