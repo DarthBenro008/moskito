@@ -1,0 +1,29 @@
+namespace router
+
+@derive(std.Json)
+struct Greeting { message: str }
+
+@derive(http.Api)
+service Greetings {
+    @http.get(path: "/hello/{id}")
+    fn hello(id: u64) -> Greeting
+}
+
+layer Greetings.Live: Greetings {
+    fn hello(id: u64) -> Greeting {
+        Greeting { message: "Hello, $id!" }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Greetings.Live, Greetings.Http.App } {
+        http.serve(8080)?
+    }
+}
+
+test "typed path parameter reaches the handler" {
+    provide { Greetings.Live, Greetings.Http.App, http.Call.Loopback } {
+        let client = Greetings.Http.Client { base: "http://local" }
+        assert client.hello(42)?.message == "Hello, 42!"
+    }
+}
