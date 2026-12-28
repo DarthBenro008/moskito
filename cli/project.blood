@@ -4,7 +4,7 @@ const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
-    for file in ["moskito/package", "moskito/moskito", "moskito/serve", "web/package", "web/web"] {
+    for file in ["moskito/package", "moskito/moskito", "moskito/serve", "web/package", "web/web", "web/guard"] {
         p.add("$name/vendor/$file.blood", read("$root/packages/$file.blood")?)
     }
     // The copied source is MIT licensed, so its notice travels with it.
@@ -226,6 +226,7 @@ To review a change without touching the project, work in a copy: `moskito openap
 
 - A service lists its routes and what each can fail with. An error type becomes a status through `impl http.Status`. An undeclared failure does not compile.
 - Invalid JSON is answered with 422 and a bad path value with 400 before a handler runs.
+- `moskito.web.Guard(contract, [])` between `App` and `Stack` makes every route need a login unless it is marked `public: true`. Provide `moskito.web.Auth` to say who is calling.
 - Log with `moskito.web.log("info", "message", [("key", value)])`. Keep secrets in `std.Redacted<str>`.
 - Settings are fields of `Settings` in `app/main.blood`. CORS and response headers are in `web()`.
 - Keep the `// moskito:` lines. The generator inserts there.

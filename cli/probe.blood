@@ -203,7 +203,7 @@ fn type_name(s: std.meta.Schema, ty: std.meta.Ty, depth: u64) -> str {
 const PROBE_MAIN: str = r#"namespace PKG.moskito_probe
 
 @derive(std.Json)
-struct Endpoint { operation: str, method: str, path: str, status: u16, summary: str, params: Vec<Wire> }
+struct Endpoint { operation: str, method: str, path: str, status: u16, summary: str, is_public: bool, params: Vec<Wire> }
 
 @derive(std.Json)
 struct Wire { name: str, wire: str, location: str, type_name: str, required: bool }
@@ -214,7 +214,7 @@ struct Contract { root: str, endpoints: Vec<Endpoint> }
 fn contract(root: str, c: http.ApiContract) -> str {
     std.json.encode(Contract { root: root.clone(), endpoints: [Endpoint {
         operation: ep.operation.clone(), method: "${ep.method}", path: ep.path.clone(), status: ep.status,
-        summary: ep.summary.clone(),
+        summary: ep.summary.clone(), is_public: ep.is_public,
         params: [Wire { name: p.name.clone(), wire: p.wire_name.clone(), location: "${p.location}",
             type_name: p.type_name.clone(), required: p.required } for p in ep.params],
     } for ep in c.endpoints] })

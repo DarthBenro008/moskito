@@ -80,7 +80,8 @@ fn close_shards(move shards: Vec<std.sync.Mutex<Vec<(u64, str)>>>) {
 
 fn worker() -> u64 {
     let job = std.tasks.job_id()
-    if job != 0 { job } else { std.perf.thread_id() }
+    // The top bit keeps the two kinds of number apart.
+    if job != 0 { job } else { std.perf.thread_id() | 1u64 << 63 }
 }
 
 /// Writes a log line carrying the current request's ID. Keep secrets in `std.Redacted`, which

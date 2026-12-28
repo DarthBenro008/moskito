@@ -5,16 +5,22 @@ fn get(path: str, token: str) -> http.Response needs { http.App } {
 }
 
 test "who may call what" {
+    let contract = Api.Http.contract()
     provide {
         Auth.Tokens(std.Redacted.new("member-t0ken"), std.Redacted.new("admin-t0ken")),
-        Api.Live, Api.Http.App, Challenge
+        Api.Live, Api.Http.App, moskito.web.Guard(contract, [])
     } {
         assert get("/health", "").status == 200
+        assert http.call(.Head, "/health").status == 200
         for token in ["", "wrong", "member-t0ke", "member-t0ken2"] {
             let refused = get("/me", token)
             assert refused.status == 401
+            assert refused.content_type == http.PROBLEM_MEDIA_TYPE
             assert refused.header("WWW-Authenticate") == .Some("Bearer")
         }
+        assert http.call(.Head, "/me").status == 401
+        assert get("/unknown", "").status == 401
+        assert get("/unknown", "member-t0ken").status == 404
         assert get("/me", "member-t0ken").status == 200
         assert get("/me", "admin-t0ken").status == 200
         assert get("/admin/report", "").status == 401

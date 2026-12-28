@@ -1,0 +1,209 @@
+namespace moskito.web
+
+@derive(std.Json, Eq, Show)
+struct Caller { name: str, admin: bool }
+
+shareable service CurrentCaller {
+    fn get() -> Option<Caller>
+    fn checks() -> u64
+    fn hits() -> u64
+    fn hit()
+}
+
+layer TestAuth: Auth, CurrentCaller {
+    let callers: Local = Local.new()
+    defer Local.close(move callers)
+    let check_count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer close_u64(move check_count)
+    let hit_count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer close_u64(move hit_count)
+
+    fn enter(req: view http.Request) -> bool {
+        check_count.with({ mut n => n = n + 1 })
+        match req.bearer() {
+            .Some("good-token") => { callers.enter(Caller { name: "ada", admin: false }); true },
+            .Some("admin-token") => { callers.enter(Caller { name: "root", admin: true }); true },
+            // Stores a caller and still refuses.
+            .Some("banned-token") => { callers.enter(Caller { name: "banned", admin: true }); false },
+            _ => false,
+        }
+    }
+    fn leave() { callers.leave() }
+    fn get() -> Option<Caller> { callers.get<Caller>() }
+    fn checks() -> u64 { check_count.with({ n => n }) }
+    fn hits() -> u64 { hit_count.with({ n => n }) }
+    fn hit() { hit_count.with({ mut n => n = n + 1 }) }
+}
+
+fn close_u64(move m: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+@derive(http.Api)
+service ChildApi {
+    @http.get(path: "/open", public: true)
+    fn open() -> str
+    @http.get(path: "/{item}")
+    fn item(item: u64) -> str
+}
+
+layer ChildApi.Live: ChildApi needs { CurrentCaller } {
+    fn open() -> str { CurrentCaller.hit(); "child-open" }
+    fn item(item: u64) -> str {
+        CurrentCaller.hit()
+        let who = match CurrentCaller.get() { .Some(c) => c.name, .None => "none" }
+        "$who:$item"
+    }
+}
+
+@derive(http.Api)
+service GuardApi {
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+    @http.get(path: "/listed")
+    fn listed() -> str
+    @http.get(path: "/me")
+    fn me() -> str
+    @http.get(path: "/unlisted")
+    fn unlisted() -> str
+    @http.get(path: "/split", public: true)
+    fn split_get() -> str
+    @http.head(path: "/split")
+    fn split_head() -> ()
+    @http.mount(path: "/orgs/{org}/items")
+    fn items(org: str, mut r: http.At<ChildApi.Http.Routes>) -> http.Response
+}
+
+layer GuardApi.Live: GuardApi needs { ChildApi, CurrentCaller } {
+    fn health() -> str {
+        CurrentCaller.hit()
+        if CurrentCaller.get().is_some() { "leaked" } else { "ok" }
+    }
+    fn listed() -> str { CurrentCaller.hit(); "listed" }
+    fn me() -> str {
+        CurrentCaller.hit()
+        match CurrentCaller.get() { .Some(c) => c.name, .None => "none" }
+    }
+    fn unlisted() -> str { CurrentCaller.hit(); "secret" }
+    fn split_get() -> str { CurrentCaller.hit(); "open-get" }
+    fn split_head() -> () { CurrentCaller.hit() }
+    fn items(org: str, mut r: http.At<ChildApi.Http.Routes>) -> http.Response { ChildApi.Http.handle(mut r) }
+}
+
+/// Extra route registered directly on `http.App`, absent from `GuardApi.Http.contract()`.
+layer ExtraRoute: http.App needs { http.App, CurrentCaller } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(.Get, "/hand-added", 999u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 999u32 { CurrentCaller.hit(); return http.Response.text(200, "hand") }
+        http.App.handle(mut req)
+    }
+}
+
+fn assert_401(r: http.Response) {
+    assert r.status == 401
+    assert r.content_type == http.PROBLEM_MEDIA_TYPE
+    assert r.header("WWW-Authenticate") == .Some("Bearer")
+    assert body(r).contains("\"status\":401")
+}
+
+test "guard enforces default-deny, single auth check, and caller scoping" {
+    let contract = GuardApi.Http.contract()
+    provide { TestAuth, ChildApi.Live, GuardApi.Live, GuardApi.Http.App, ExtraRoute, Guard(contract, [(.Get, "/listed")]) } {
+        // Public via @http.get(..., public: true) and via explicit public list: 0 auth checks.
+        let h = http.call(.Get, "/health")
+        assert h.status == 200 && body(h) == "ok" && CurrentCaller.checks() == 0
+        let l = http.call(.Get, "/listed")
+        assert l.status == 200 && body(l) == "listed" && CurrentCaller.checks() == 0
+
+        let hits_before = CurrentCaller.hits()
+        // Missing token, wrong token, forged headers, unlisted route, hand-added route: all 401, handler never runs.
+        assert_401(http.call(.Get, "/me"))
+        assert_401(http.call(.Get, "/me", "Authorization: Bearer wrong"))
+        assert_401(http.call(.Get, "/me", "X-User: root\r\nX-Forwarded-User: root\r\n"))
+        assert_401(http.call(.Get, "/me", "Authorization: Bearer banned-token"))
+        assert CurrentCaller.get().is_none()
+        assert_401(http.call(.Get, "/unlisted"))
+        assert_401(http.call(.Get, "/hand-added"))
+        assert CurrentCaller.hits() == hits_before
+
+        // Right token: handler gets caller via Local without a second auth check, cleared after request.
+        let checks_before = CurrentCaller.checks()
+        let ok = http.call(.Get, "/me", "Authorization: Bearer good-token")
+        assert ok.status == 200 && body(ok) == "ada"
+        assert CurrentCaller.checks() == checks_before + 1
+        assert CurrentCaller.get().is_none()
+
+        // Public route does not leak a previous caller even when Authorization is absent.
+        let h2 = http.call(.Get, "/health")
+        assert h2.status == 200 && body(h2) == "ok"
+    }
+}
+
+test "guard handles unknown paths, 405, HEAD, mounts, and encoded paths fail-closed" {
+    let contract = GuardApi.Http.contract()
+    provide { TestAuth, ChildApi.Live, GuardApi.Live, GuardApi.Http.App, Guard(contract, []) } {
+        // Unknown path (404) and wrong method (405): 401 without token, 404/405 with token.
+        assert_401(http.call(.Get, "/nope"))
+        assert http.call(.Get, "/nope", "Authorization: Bearer good-token").status == 404
+        assert_401(http.call(.Post, "/me"))
+        assert_401(http.call(.Post, "/health"))
+        assert http.call(.Post, "/me", "Authorization: Bearer good-token").status == 405
+
+        // HEAD follows GET publicness unless an explicit HEAD route exists.
+        assert http.call(.Head, "/health").status == 200
+        assert_401(http.call(.Head, "/me"))
+        assert http.call(.Head, "/me", "Authorization: Bearer good-token").status == 200
+        assert http.call(.Get, "/split").status == 200
+        assert_401(http.call(.Head, "/split"))
+        assert http.call(.Head, "/split", "Authorization: Bearer good-token").status == 204
+
+        // Mounted routes: public child is open, protected child requires token and receives caller.
+        let m_open = http.call(.Get, "/orgs/acme/items/open")
+        assert m_open.status == 200 && body(m_open) == "child-open"
+        assert_401(http.call(.Get, "/orgs/acme/items/7"))
+        let m_ok = http.call(.Get, "/orgs/acme/items/7", "Authorization: Bearer good-token")
+        assert m_ok.status == 200 && body(m_ok) == "ada:7"
+
+        // Encoded paths, traversal, trailing slashes, and query tricks fail closed.
+        for trick in ["/%6de", "/health/../me", "/health/", "/me?public=/health", "/orgs/acme/items/%37"] {
+            assert_401(http.call(.Get, trick))
+        }
+    }
+}
+
+test "guard with Stack allows CORS preflight and rejects bare OPTIONS" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    let contract = GuardApi.Http.contract()
+    let opts = Options { cors: http.CorsConfig { allow_origins: ["https://a.example"], allow_headers: "Authorization" } }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Log.Memory(lines), Ids, TestAuth, ChildApi.Live, GuardApi.Live, GuardApi.Http.App, Guard(contract, []), Stack(opts) } {
+        let pre = http.call(.Options, "/me", "Origin: https://a.example\r\nAccess-Control-Request-Method: GET\r\n")
+        assert pre.status == 204 && pre.header("Access-Control-Allow-Origin") == .Some("https://a.example")
+        assert CurrentCaller.hits() == 0 && CurrentCaller.checks() == 0
+
+        // Bare OPTIONS (no Origin) is not a CORS preflight and is rejected with 401.
+        assert_401(http.call(.Options, "/me"))
+
+        // 401 from Guard still gets CORS headers and X-Request-Id from Stack.
+        let denied = http.call(.Get, "/me", "Origin: https://a.example\r\n")
+        assert_401(denied)
+        assert denied.header("Access-Control-Allow-Origin") == .Some("https://a.example")
+        assert denied.header(ID).is_some()
+    }
+
+    // Without CORS configured, even OPTIONS with Origin fails closed with 401.
+    provide { TestAuth, ChildApi.Live, GuardApi.Live, GuardApi.Http.App, Guard(contract, []) } {
+        assert_401(http.call(.Options, "/me", "Origin: https://a.example\r\nAccess-Control-Request-Method: GET\r\n"))
+    }
+}
+
+test "unknown public entry fails at startup" {
+    let contract = GuardApi.Http.contract()
+    for bad in [(http.Method.Get, "/does-not-exist"), (http.Method.Post, "/health"), (http.Method.Get, "/orgs/acme/items/7")] {
+        let res = try {
+            provide { TestAuth, ChildApi.Live, GuardApi.Live, GuardApi.Http.App, Guard(contract, [(bad.0, bad.1.clone())]) } { () }
+        }
+        assert res.is_err()
+    }
+}

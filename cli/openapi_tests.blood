@@ -65,3 +65,12 @@ test "a type nothing describes is marked, not guessed" {
     assert doc.contains("x-moskito-inexact")
     assert api_diff(std.json.Value.parse(doc)?, std.json.Value.parse(doc)?).all({ c => !c.breaking })
 }
+
+test "public routes are marked in OpenAPI" {
+    let pub_entry = sample_entry()
+    pub_entry.is_public = true
+    let doc = std.json.Value.parse(openapi("shop", "1", [pub_entry], sample_types()))?
+    assert at(routes(doc)[0].op, "x-moskito-public") == .Bool { value: true }
+    let priv_doc = std.json.Value.parse(openapi("shop", "1", [sample_entry()], sample_types()))?
+    assert at(routes(priv_doc)[0].op, "x-moskito-public") is .Null
+}

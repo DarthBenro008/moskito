@@ -82,6 +82,7 @@ fn operation_doc(mut w: std.json.Writer, e: Entry, types: Vec<TypeInfo>) {
                 w.field("writes", f.writes)
             } })
         }
+        if e.is_public { w.field_bool("x-moskito-public", true) }
     } })
 }
 

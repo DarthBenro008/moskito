@@ -30,7 +30,7 @@ Blood asks you to approve what a package may access. If it prints `Grant` lines,
 
 | Package | Add to the command |
 | --- | --- |
-| Request IDs, logs, CORS, security headers | `--path packages/web --name moskito.web --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio` |
+| Login guard, request IDs, logs, CORS, security headers | `--path packages/web --name moskito.web --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio` |
 | Migrations and test databases | `--path packages/db --name moskito.db --caps Clock,Stdio` |
 | Background jobs and messages between threads | `--path packages/work --name moskito.work --caps Process,Scheduler` |
 | The io_uring server | `--path packages/net --name moskito.net --caps Clock,Net,Process,Scheduler` |
@@ -144,6 +144,7 @@ impl http.Status for Database {
 
 **Running it**
 - Request IDs, JSON logs, CORS settings and security headers by default.
+- [Authentication for every route](examples/auth/main.blood) with one layer: a new route needs a login until you mark it `public: true`.
 - Requests run on several threads, with a clean shutdown.
 - [`moskito.work`](packages/work/README.md) for typed background jobs and messages between threads.
 - [`moskito.net`](packages/net/README.md), an experimental, opt-in HTTP engine on io_uring.
@@ -177,7 +178,7 @@ Every command takes `--json`, with stable codes and exit statuses. The one excep
 - **`moskito.net`** has no TLS, and typed apps on it cannot stream.
 - **Background jobs** live in memory. They are lost if the process dies.
 - **Cloudflare Workers:** no PostgreSQL, threads or background work. Migrations run by themselves there, destructive ones included, so review them before you deploy.
-- **Next:** authentication and sessions, rate limiting, caching, durable queues and scheduled tasks. See the [product requirements](docs/PRD.md).
+- **Next:** sessions, rate limiting, caching, durable queues and scheduled tasks. See the [product requirements](docs/PRD.md).
 
 ## Working on Moskito
 

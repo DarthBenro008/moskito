@@ -1,0 +1,91 @@
+/// Default-deny authentication guard and request-scoped caller storage.
+namespace moskito.web
+
+/// Decides who is calling before a protected route runs. Return `false` to answer 401.
+/// `leave` always follows, also after `false`.
+/// Store the identified caller in a [[Local]] during `enter` and drop it in `leave` so typed
+/// handlers read it without authenticating twice.
+pub shareable service Auth {
+    fn enter(req: view http.Request) -> bool
+    fn leave()
+}
+
+/// Answers 401 (`WWW-Authenticate: Bearer`, `application/problem+json`) before the handler runs
+/// for every route except those marked `public: true` in `contract` or listed in `public`.
+/// Put this inside [[Stack]] so CORS preflight, request IDs and logging wrap it.
+/// Fails at startup if any entry in `public` matches no route in `contract`.
+pub layer Guard(contract: http.ApiContract, public: Vec<(http.Method, str)>): http.App needs { http.App, Auth } fails { http.RouteConflict } {
+    let allowed: Vec<(http.Method, str)> = public_routes(contract, public)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if is_public(contract, allowed, req) { return challenge(http.App.handle(mut req)) }
+        // Also after a refusal: a caller stored by `enter` must never reach this worker's next request.
+        defer Auth.leave()
+        if !Auth.enter(req) { return http.problem(401u16, "authentication required").with_header("WWW-Authenticate", "Bearer") }
+        challenge(http.App.handle(mut req))
+    }
+}
+
+priv fn public_routes(contract: http.ApiContract, public: Vec<(http.Method, str)>) -> Vec<(http.Method, str)> fails { http.RouteConflict } {
+    let out = [(ep.method, ep.path.clone()) for ep in contract.endpoints if ep.is_public]
+    for i in 0..public.len() {
+        let (method, path) = (public[i].0, public[i].1.clone())
+        if !has_endpoint(contract, method, path) {
+            fail http.RouteConflict.InvalidPattern { index: i, path, reason: "public route is not in contract" }
+        }
+        out.push((method, path))
+    }
+    out
+}
+
+priv fn has_endpoint(contract: http.ApiContract, method: http.Method, pattern: str) -> bool {
+    for ep in contract.endpoints { if ep.method == method && ep.path == pattern { return true } }
+    false
+}
+
+priv fn is_public(contract: http.ApiContract, allowed: Vec<(http.Method, str)>, req: http.Request) -> bool {
+    if req.match_status != 200u16 || req.route_id == http.NO_ROUTE || req.pattern.is_empty() { return false }
+    let method = req.head.method
+    if method is .Head && !has_endpoint(contract, .Head, req.pattern) { method = .Get }
+    for i in 0..allowed.len() { if allowed[i].0 == method && allowed[i].1 == req.pattern { return true } }
+    false
+}
+
+priv fn challenge(move ans: http.Response) -> http.Response {
+    if ans.status == 401u16 && ans.header("WWW-Authenticate").is_none() { ans.with_header("WWW-Authenticate", "Bearer") } else { ans }
+}
+
+/// Worker-scoped storage for the active request, passing a typed caller from [[Guard]] to handlers
+/// without re-authenticating or smuggling HTTP headers.
+pub struct Local { priv shards: Vec<std.sync.Mutex<Vec<(u64, str)>>> }
+
+pub fn Local.new() -> Local { Local { shards: new_shards() } }
+
+pub fn Local.close(move local: Local) { let Local { shards } = move local; close_shards(move shards) }
+
+pub fn Local.enter<T: std.Json>(local: Local, value: T) {
+    let me = worker()
+    let encoded = std.json.encode(value)
+    local.shards[me % SHARDS].with({ mut xs => xs.push((me, encoded.clone())) })
+}
+
+pub fn Local.leave(local: Local) {
+    let me = worker()
+    local.shards[me % SHARDS].with({ mut xs => {
+        let i = xs.len()
+        while i > 0 { i = i - 1; if xs[i].0 == me { let _ = (try xs.remove(i)).ok(); break } }
+    } })
+}
+
+pub fn Local.get<T: std.Json>(local: Local) -> Option<T> {
+    let me = worker()
+    let raw = local.shards[me % SHARDS].with({ xs => {
+        let out = ""
+        let i = xs.len()
+        while i > 0 { i = i - 1; if xs[i].0 == me { out = xs[i].1.clone(); break } }
+        out
+    } })
+    if raw.is_empty() { .None } else { (try std.json.decode<T>(raw)).ok() }
+}

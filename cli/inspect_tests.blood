@@ -108,3 +108,12 @@ test "each error type expands to its values and statuses" {
     let found = statuses([ErrorStatus { name: "app.Failure", status: .None }, ErrorStatus { name: "app.Big", status: .None }], rows)
     assert [failure(e) for e in found] == ["app.Failure.Taken(409)", "app.Failure.Broken(500)", "app.Big(?)"]
 }
+
+test "routes table marks public endpoints" {
+    let out = render(Data { routes: [
+        Entry { id: "api.health", method: "GET", path: "/health", is_public: true },
+        Entry { id: "api.me", method: "GET", path: "/me", is_public: false },
+    ] })
+    assert out.contains("PUBLIC")
+    assert out.contains("/health") && out.contains("yes")
+}

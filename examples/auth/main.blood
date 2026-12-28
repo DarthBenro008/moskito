@@ -1,5 +1,5 @@
-/// Bearer-token authentication: one service decides who is calling, and each handler that needs a
-/// user asks it. `/health` does not ask, so it is public.
+/// Bearer-token authentication: `moskito.web.Guard` protects every route by default except those
+/// marked `public: true`, and passes the identified user to handlers through `moskito.web.Local`.
 namespace auth
 
 /// Tokens come from the environment. `std.Redacted` prints as `<REDACTED>`, so they cannot slip
@@ -22,53 +22,48 @@ impl http.Status for Denied {
     fn status(e: Self) -> u16 { match e { .Unknown => 401, .Forbidden => 403 } }
 }
 
-/// The one place that decides who is calling. Swap the layer to look users up in a database.
-shareable service Auth { fn user(token: Option<str>) -> User fails { Denied } }
+/// The authenticated caller for the active request.
+shareable service Auth { fn user() -> User fails { Denied } }
 
-layer Auth.Tokens(member: std.Redacted<str>, admin: std.Redacted<str>): Auth {
-    fn user(token: Option<str>) -> User fails { Denied } {
-        let .Some(given) = token else { fail Denied.Unknown }
+/// The one place that decides who is calling. Swap the layer to look users up in a database.
+layer Auth.Tokens(member: std.Redacted<str>, admin: std.Redacted<str>): moskito.web.Auth, Auth {
+    let users: moskito.web.Local = moskito.web.Local.new()
+    defer moskito.web.Local.close(move users)
+
+    fn enter(req: view http.Request) -> bool {
+        let .Some(given) = req.bearer() else { return false }
         // `eq_str` takes the same time wherever the first wrong byte is. Compare both every time.
         let is_member = member.eq_str(given)
         let is_admin = admin.eq_str(given)
-        if is_admin { User { name: "root", admin: true } }
-        else if is_member { User { name: "ada", admin: false } }
-        else { fail Denied.Unknown }
+        if is_admin { users.enter(User { name: "root", admin: true }); true }
+        else if is_member { users.enter(User { name: "ada", admin: false }); true }
+        else { false }
+    }
+    fn leave() { users.leave() }
+    fn user() -> User fails { Denied } {
+        let .Some(u) = users.get<User>() else { fail Denied.Unknown }
+        u
     }
 }
 
 @derive(http.Api)
 service Api {
-    @http.get(path: "/health")
+    @http.get(path: "/health", public: true)
     fn health() -> str
 
-    /// `@http.request` hands over the request, and `bearer` reads `Authorization: Bearer <token>`.
     @http.get(path: "/me")
-    @http.request(req)
-    fn me(req: view http.Request) -> User fails { Denied }
+    fn me() -> User fails { Denied }
 
     @http.get(path: "/admin/report")
-    @http.request(req)
-    fn report(req: view http.Request) -> str fails { Denied }
+    fn report() -> str fails { Denied }
 }
 
 layer Api.Live: Api needs { Auth } {
     fn health() -> str { "ok" }
-    fn me(req: view http.Request) -> User fails { Denied } { Auth.user(req.bearer())? }
-    fn report(req: view http.Request) -> str fails { Denied } {
-        let user = Auth.user(req.bearer())?
-        if !user.admin { fail Denied.Forbidden }
+    fn me() -> User fails { Denied } { Auth.user()? }
+    fn report() -> str fails { Denied } {
+        if !Auth.user()?.admin { fail Denied.Forbidden }
         "all systems normal"
-    }
-}
-
-/// Middleware: every 401 must tell the client how to authenticate.
-layer Challenge: http.App needs { http.App } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        let answer = http.App.handle(mut req)
-        if answer.status == 401 { answer.with_header("WWW-Authenticate", "Bearer") } else { answer }
     }
 }
 
@@ -76,10 +71,12 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             let settings = config.Loader.new().with_env_keys(["PORT", "MEMBER_TOKEN", "ADMIN_TOKEN"]).decode<Settings>()?
+            let contract = Api.Http.contract()
             provide {
-                moskito.web.Log.Stderr, moskito.web.Ids, Auth.Tokens(settings.member.clone(), settings.admin.clone()),
-                Api.Live, Api.Http.App, Challenge, moskito.web.Stack(.{})
-            } { moskito.serve(settings.port, Api.Http.contract(), .{})? }
+                moskito.web.Log.Stderr, moskito.web.Ids,
+                Auth.Tokens(settings.member.clone(), settings.admin.clone()),
+                Api.Live, Api.Http.App, moskito.web.Guard(contract, []), moskito.web.Stack(.{})
+            } { moskito.serve(settings.port, contract, .{})? }
             0
         } catch {
             // Names every missing setting, never a value.

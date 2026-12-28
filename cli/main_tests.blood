@@ -64,7 +64,7 @@ test "upgrade replaces the framework and nothing else" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         fixture()?
         for dir in ["src/packages/moskito", "src/packages/web", "src/packages/db", "vendor/db", "vendor/moskito"] { std.sys.Fs.make_dir_all(dir)? }
-        for file in ["LICENSE", "package.lock", "packages/moskito/package.blood", "packages/moskito/moskito.blood", "packages/moskito/serve.blood", "packages/web/package.blood", "packages/web/web.blood",
+        for file in ["LICENSE", "package.lock", "packages/moskito/package.blood", "packages/moskito/moskito.blood", "packages/moskito/serve.blood", "packages/web/package.blood", "packages/web/web.blood", "packages/web/guard.blood",
             "packages/db/db.blood", "packages/db/command.blood", "packages/db/diff.blood", "packages/db/plan.blood", "packages/db/risk.blood", "packages/db/schema.blood", "packages/db/testing.blood"] {
             std.sys.write_text("src/$file", "new $file")?
         }

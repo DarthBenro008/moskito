@@ -24,6 +24,7 @@ struct Entry {
     params: Vec<Input> = [], errors: Vec<ErrorStatus> = [],
     /// `null` when the operation declares none: unknown, not harmless.
     effects: Option<Effects> = .None,
+    @std.Json(rename: "public") is_public: bool = false,
     // Detail only, present when a route or resource is named.
     @std.Json(omit_empty) source: Option<Location> = .None,
     @std.Json(omit_empty) handlers: Option<Vec<Location>> = .None,
@@ -78,7 +79,7 @@ struct Named { name: str, @std.Json(rename: "type") type_name: str }
 struct Table { root: str, endpoints: Vec<Row> }
 
 @derive(std.Json)
-struct Row { operation: str, method: str, path: str, status: u16, summary: str, params: Vec<Wire> }
+struct Row { operation: str, method: str, path: str, status: u16, summary: str, is_public: bool = false, params: Vec<Wire> }
 
 @derive(std.Json)
 struct Wire { name: str, wire: str, location: str, type_name: str, required: bool }
@@ -599,6 +600,7 @@ fn complete(mut entry: Entry, row: Row) fails { Failure } {
     entry.path = row.path.clone()
     entry.status = row.status
     entry.summary = row.summary.clone()
+    entry.is_public = row.is_public
     let params = [p.clone() for p in entry.params if p.location == "path" && !row.params.any({ w => w.name == p.name })]
     for w in row.params {
         let type_name = w.type_name.clone()
@@ -756,6 +758,7 @@ fn render(data: Data) -> str {
             out.push("  input   ${e.input ?? "none"}\n  output  ${e.output ?? "none"}\n")
             out.push("  errors  ${if e.errors.is_empty() { "none declared" } else { std.text.join([failure(x) for x in e.errors], ", ") }}\n")
             out.push("  effects ${effects(e)}\n")
+            if e.is_public { out.push("  public  yes\n") }
             if e.source is .Some(at) { out.push("  source  ${place(at)}\n") }
             if e.handlers is .Some(all) { for at in all { out.push("  handler ${at.name} ${place(at)}\n") } }
             if e.tests is .Some(all) {
@@ -774,13 +777,13 @@ fn render(data: Data) -> str {
         }
         out.push("Tests listed install the service; whether each calls the route is not checked.\n")
     } else {
-        let rows: Vec<Vec<str>> = [["METHOD", "PATH", "ID", "INPUT", "OUTPUT", "ERRORS", "EFFECTS"]]
+        let rows: Vec<Vec<str>> = [["METHOD", "PATH", "ID", "INPUT", "OUTPUT", "ERRORS", "EFFECTS", "PUBLIC"]]
         for e in data.routes {
             let input = ["${p.name}${if p.required { "" } else { "?" }}:${p.type_name}" for p in e.params]
             if e.input is .Some(body) { input.push(body.clone()) }
             let output = e.output.clone() ?? "-"
             rows.push([e.method.clone(), e.path.clone(), e.id.clone(), dash(std.text.join(input, " ")),
-                output, dash(std.text.join([failure(x) for x in e.errors], " ")), effects(e)])
+                output, dash(std.text.join([failure(x) for x in e.errors], " ")), effects(e), if e.is_public { "yes" } else { "-" }])
         }
         out = table(rows)
     }
