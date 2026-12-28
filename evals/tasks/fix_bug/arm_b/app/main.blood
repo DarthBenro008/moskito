@@ -1,0 +1,79 @@
+namespace app
+
+@derive(http.Api)
+service Root {
+    @http.get(path: "/")
+    fn health() -> str
+    @http.mount(path: "/tickets")
+    fn tickets(mut r: http.At<Tickets.Http.Routes>) -> http.Response
+    // moskito:routes
+}
+
+layer Root.Live: Root needs {
+    Tickets,
+    // moskito:services
+} {
+    fn health() -> str { "ok" }
+    fn tickets(mut r: http.At<Tickets.Http.Routes>) -> http.Response { Tickets.Http.handle(mut r) }
+    // moskito:handlers
+}
+
+pub fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
+    [
+        Tickets.migration(_dialect),
+        // moskito:migrations
+    ]
+}
+
+@derive(config.Config)
+struct Settings {
+    @config.Config(env: "PORT") port: u16 = 8080,
+    @config.Config(env: "DATABASE_PATH") database_path: str = "app.db",
+}
+
+pub fn main() -> u8 fails { http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            config.Error { issues } => stop("${config.Error { issues }}"),
+            std.sys.IoError { path, kind } => stop("Cannot open $path: $kind"),
+            moskito.db.NotCurrent { pending, modified } => stop("${moskito.db.NotCurrent { pending, modified }}"),
+            sql.Error.Connection => stop("Cannot reach the database."),
+            e => fail e,
+        }
+    }
+}
+
+fn stop(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1 }
+
+fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { config.Error, std.sys.IoError, http.RouteConflict, sql.Error, moskito.db.NotCurrent } {
+    let settings = config.Loader.new().with_dotenv_file(".env", true).with_env_keys(["PORT", "DATABASE_PATH"]).decode<Settings>()?
+    let args = std.os.args()
+    if args.get_cloned(0) == .Some("db") {
+        let scratch = settings.database_path.concat(".scratch")
+        defer std.sys.Fs.remove(scratch) ?? ()
+        return provide { sql.sqlite.Open(scratch, .{}) } { provide { moskito.db.ScratchDb } {
+            provide { sql.sqlite.Open(settings.database_path, .{}) } { moskito.db.command(args.slice(1, args.len()), migrations(.Sqlite))? }
+        } }
+    }
+    provide { sql.sqlite.Open(settings.database_path, .{}) } { serve(settings.port)? }
+    0
+}
+
+pub bundle App = {
+    Tickets.Sql,
+    // moskito:layers
+    Root.Live, Root.Http.App
+}
+
+pub fn web() -> moskito.web.Options { .{} }
+
+fn serve(port: u16) needs { std.sys.Host, std.tasks.Tasks, sql.Db } fails { std.sys.IoError, http.RouteConflict, sql.Error, moskito.db.NotCurrent } {
+    moskito.db.ensure_current(migrations(sql.Db.dialect()))?
+    provide {
+        moskito.web.Log.Stderr, moskito.web.Ids, App, moskito.StrictParams(Root.Http.contract()), moskito.web.Stack(web())
+    } { moskito.serve(port, Root.Http.contract(), .{})? }
+}
+
+test "health" {
+    assert Root.Http.contract().endpoints[0].path == "/"
+}

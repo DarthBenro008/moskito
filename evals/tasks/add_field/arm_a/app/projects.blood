@@ -1,0 +1,71 @@
+namespace app
+
+@derive(sql.Row)
+struct Projects.Row { id: i64, name: str, active: bool }
+
+@derive(std.Json)
+struct Projects.Output { id: i64, name: str, active: bool }
+
+@derive(std.Json)
+struct Projects.Input { name: str, active: bool }
+
+fn Projects.Row.public(r: Projects.Row) -> Projects.Output {
+    Projects.Output { id: r.id, name: r.name.clone(), active: r.active }
+}
+
+@derive(http.Api)
+service Projects {
+    @http.get(path: "/")
+    fn list(after: Option<i64>) -> Vec<Projects.Output> fails { Database }
+
+    @http.get(path: "/{id}")
+    fn get(id: i64) -> Projects.Output fails { std.NotFound, Database }
+
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: Projects.Input) -> Projects.Output fails { Database }
+
+    @http.put(path: "/{id}")
+    @http.body(input)
+    fn update(id: i64, input: Projects.Input) -> Projects.Output fails { std.NotFound, Database }
+
+    @http.delete(path: "/{id}", status: 204)
+    fn remove(id: i64) fails { std.NotFound, Database }
+}
+
+layer Projects.Sql: Projects needs { sql.Db } {
+    fn list(after: Option<i64>) -> Vec<Projects.Output> fails { Database } {
+        let rows = sql"SELECT id, \"name\", \"active\" FROM \"projects\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Projects.Row>() ?? fail Database {}
+        [r.public() for r in rows]
+    }
+
+    fn get(id: i64) -> Projects.Output fails { std.NotFound, Database } {
+        let found = sql"SELECT id, \"name\", \"active\" FROM \"projects\" WHERE id = $id".query_opt<Projects.Row>() ?? fail Database {}
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn create(input: Projects.Input) -> Projects.Output fails { Database } {
+        let row = sql"INSERT INTO \"projects\"(\"name\", \"active\") VALUES(${input.name}, ${input.active}) RETURNING id, \"name\", \"active\"".returning_one<Projects.Row>() ?? fail Database {}
+        row.public()
+    }
+
+    fn update(id: i64, input: Projects.Input) -> Projects.Output fails { std.NotFound, Database } {
+        let found = sql"UPDATE \"projects\" SET \"name\" = ${input.name}, \"active\" = ${input.active} WHERE id = $id RETURNING id, \"name\", \"active\"".returning_opt<Projects.Row>() ?? fail Database {}
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn remove(id: i64) fails { std.NotFound, Database } {
+        let count = sql"DELETE FROM \"projects\" WHERE id = $id".exec() ?? fail Database {}
+        if count == 0 { fail std.NotFound {} }
+    }
+}
+
+fn Projects.migration() -> sql.Migration {
+    sql.Migration {
+        version: 1,
+        name: "create_projects",
+        up: "CREATE TABLE \"projects\"(id INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"active\" BOOLEAN NOT NULL);",
+    }
+}

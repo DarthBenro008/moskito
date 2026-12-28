@@ -1,0 +1,74 @@
+namespace app
+
+@derive(sql.Row)
+struct Customers.Row { id: i64, name: str, email: str, phone: str }
+
+@derive(std.Json)
+struct Customers.Output { id: i64, name: str, email: str, phone: str }
+
+@derive(std.Json)
+struct Customers.Input { name: str, email: str, phone: str }
+
+fn Customers.Row.public(r: Customers.Row) -> Customers.Output {
+    Customers.Output { id: r.id, name: r.name.clone(), email: r.email.clone(), phone: r.phone.clone() }
+}
+
+@derive(http.Api)
+service Customers {
+    @moskito.effects(reads: "customers")
+    @http.get(path: "/")
+    fn list(after: Option<i64>) -> Vec<Customers.Output> fails { Database }
+
+    @moskito.effects(reads: "customers")
+    @http.get(path: "/{id}")
+    fn get(id: i64) -> Customers.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "customers")
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: Customers.Input) -> Customers.Output fails { Database }
+
+    @moskito.effects(writes: "customers")
+    @http.put(path: "/{id}")
+    @http.body(input)
+    fn update(id: i64, input: Customers.Input) -> Customers.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "customers")
+    @http.delete(path: "/{id}", status: 204)
+    fn remove(id: i64) fails { std.NotFound, Database }
+}
+
+layer Customers.Sql: Customers needs { sql.Db, moskito.web.Log, moskito.web.RequestId, std.sys.Clock } {
+    fn list(after: Option<i64>) -> Vec<Customers.Output> fails { Database } {
+        let rows = stored(try sql"SELECT id, \"name\", \"email\", \"phone\" FROM \"customers\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Customers.Row>())?
+        [r.public() for r in rows]
+    }
+
+    fn get(id: i64) -> Customers.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"SELECT id, \"name\", \"email\", \"phone\" FROM \"customers\" WHERE id = $id".query_opt<Customers.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn create(input: Customers.Input) -> Customers.Output fails { Database } {
+        stored(try sql"INSERT INTO \"customers\"(\"name\", \"email\", \"phone\") VALUES(${input.name}, ${input.email}, ${input.phone}) RETURNING id, \"name\", \"email\", \"phone\"".returning_one<Customers.Row>())?.public()
+    }
+
+    fn update(id: i64, input: Customers.Input) -> Customers.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"UPDATE \"customers\" SET \"name\" = ${input.name}, \"email\" = ${input.email}, \"phone\" = ${input.phone} WHERE id = $id RETURNING id, \"name\", \"email\", \"phone\"".returning_opt<Customers.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn remove(id: i64) fails { std.NotFound, Database } {
+        if stored(try sql"DELETE FROM \"customers\" WHERE id = $id".exec())? == 0 { fail std.NotFound {} }
+    }
+}
+
+fn Customers.migration(dialect: sql.Dialect) -> sql.Migration {
+    sql.Migration {
+        version: 1,
+        name: "create_customers",
+        up: "CREATE TABLE \"customers\"(id ${moskito.db.generated_key(dialect)}, \"name\" TEXT NOT NULL, \"email\" TEXT NOT NULL, \"phone\" TEXT NOT NULL);",
+    }
+}

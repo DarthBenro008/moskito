@@ -1,0 +1,121 @@
+--- a/app/main.blood
++++ b/app/main.blood
+@@ -4,6 +4,8 @@
+ service Root {
+     @http.get(path: "/")
+     fn health() -> str
++    @http.get(path: "/stats")
++    fn stats() -> str
+     @http.mount(path: "/customers")
+     fn customers(mut r: http.At<Customers.Http.Routes>) -> http.Response
+     @http.mount(path: "/orders")
+@@ -17,6 +19,7 @@
+     // moskito:services
+ } {
+     fn health() -> str { "ok" }
++    fn stats() -> str { "ready" }
+     fn customers(mut r: http.At<Customers.Http.Routes>) -> http.Response { Customers.Http.handle(mut r) }
+     fn orders(mut r: http.At<Orders.Http.Routes>) -> http.Response { Orders.Http.handle(mut r) }
+     // moskito:handlers
+@@ -26,6 +29,7 @@
+     [
+         Customers.migration(_dialect),
+         Orders.migration(_dialect),
++        Customers.migration_v3(),
+         // moskito:migrations
+     ]
+ }
+--- a/app/customers.blood
++++ b/app/customers.blood
+@@ -1,16 +1,16 @@
+ namespace app
+ 
+ @derive(sql.Row)
+-struct Customers.Row { id: i64, name: str, email: str, phone: str }
++struct Customers.Row { id: i64, name: str, email: str, area: str }
+ 
+ @derive(std.Json)
+-struct Customers.Output { id: i64, name: str, email: str, phone: str }
++struct Customers.Output { id: i64, name: str, email: str, area: str }
+ 
+ @derive(std.Json)
+-struct Customers.Input { name: str, email: str, phone: str }
++struct Customers.Input { name: str, email: str, area: str }
+ 
+ fn Customers.Row.public(r: Customers.Row) -> Customers.Output {
+-    Customers.Output { id: r.id, name: r.name.clone(), email: r.email.clone(), phone: r.phone.clone() }
++    Customers.Output { id: r.id, name: r.name.clone(), email: r.email.clone(), area: r.area.clone() }
+ }
+ 
+ @derive(http.Api)
+@@ -33,36 +33,30 @@
+     @http.body(input)
+     fn update(id: i64, input: Customers.Input) -> Customers.Output fails { std.NotFound, Database }
+ 
+-    @moskito.effects(writes: "customers")
+-    @http.delete(path: "/{id}", status: 204)
+-    fn remove(id: i64) fails { std.NotFound, Database }
+ }
+ 
+ layer Customers.Sql: Customers needs { sql.Db, moskito.web.Log, moskito.web.RequestId, std.sys.Clock } {
+     fn list(after: Option<i64>) -> Vec<Customers.Output> fails { Database } {
+-        let rows = stored(try sql"SELECT id, \"name\", \"email\", \"phone\" FROM \"customers\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Customers.Row>())?
++        let rows = stored(try sql"SELECT id, \"name\", \"email\", \"area\" FROM \"customers\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Customers.Row>())?
+         [r.public() for r in rows]
+     }
+ 
+     fn get(id: i64) -> Customers.Output fails { std.NotFound, Database } {
+-        let found = stored(try sql"SELECT id, \"name\", \"email\", \"phone\" FROM \"customers\" WHERE id = $id".query_opt<Customers.Row>())?
++        let found = stored(try sql"SELECT id, \"name\", \"email\", \"area\" FROM \"customers\" WHERE id = $id".query_opt<Customers.Row>())?
+         let .Some(row) = found else { fail std.NotFound {} }
+         row.public()
+     }
+ 
+     fn create(input: Customers.Input) -> Customers.Output fails { Database } {
+-        stored(try sql"INSERT INTO \"customers\"(\"name\", \"email\", \"phone\") VALUES(${input.name}, ${input.email}, ${input.phone}) RETURNING id, \"name\", \"email\", \"phone\"".returning_one<Customers.Row>())?.public()
++        stored(try sql"INSERT INTO \"customers\"(\"name\", \"email\", \"area\") VALUES(${input.name}, ${input.email}, ${input.area}) RETURNING id, \"name\", \"email\", \"area\"".returning_one<Customers.Row>())?.public()
+     }
+ 
+     fn update(id: i64, input: Customers.Input) -> Customers.Output fails { std.NotFound, Database } {
+-        let found = stored(try sql"UPDATE \"customers\" SET \"name\" = ${input.name}, \"email\" = ${input.email}, \"phone\" = ${input.phone} WHERE id = $id RETURNING id, \"name\", \"email\", \"phone\"".returning_opt<Customers.Row>())?
++        let found = stored(try sql"UPDATE \"customers\" SET \"name\" = ${input.name}, \"email\" = ${input.email}, \"area\" = ${input.area} WHERE id = $id RETURNING id, \"name\", \"email\", \"area\"".returning_opt<Customers.Row>())?
+         let .Some(row) = found else { fail std.NotFound {} }
+         row.public()
+     }
+ 
+-    fn remove(id: i64) fails { std.NotFound, Database } {
+-        if stored(try sql"DELETE FROM \"customers\" WHERE id = $id".exec())? == 0 { fail std.NotFound {} }
+-    }
+ }
+ 
+ fn Customers.migration(dialect: sql.Dialect) -> sql.Migration {
+@@ -72,3 +66,11 @@
+         up: "CREATE TABLE \"customers\"(id ${moskito.db.generated_key(dialect)}, \"name\" TEXT NOT NULL, \"email\" TEXT NOT NULL, \"phone\" TEXT NOT NULL);",
+     }
+ }
++
++fn Customers.migration_v3() -> sql.Migration {
++    sql.Migration {
++        version: 3,
++        name: "replace_phone_with_area_and_order_notes",
++        up: "ALTER TABLE \"customers\" DROP COLUMN \"phone\"; ALTER TABLE \"customers\" ADD COLUMN \"area\" TEXT NOT NULL DEFAULT 'us'; ALTER TABLE \"orders\" ADD COLUMN \"notes\" TEXT;",
++    }
++}
+--- a/app/orders.blood
++++ b/app/orders.blood
+@@ -4,13 +4,13 @@
+ struct Orders.Row { id: i64, customer_id: i64, total_cents: i64, status: str }
+ 
+ @derive(std.Json)
+-struct Orders.Output { id: i64, customer_id: i64, total_cents: i64, status: str }
++struct Orders.Output { id: i64, customer_id: i64, total_cents: str, status: str }
+ 
+ @derive(std.Json)
+ struct Orders.Input { customer_id: i64, total_cents: i64, status: str }
+ 
+ fn Orders.Row.public(r: Orders.Row) -> Orders.Output {
+-    Orders.Output { id: r.id, customer_id: r.customer_id, total_cents: r.total_cents, status: r.status.clone() }
++    Orders.Output { id: r.id, customer_id: r.customer_id, total_cents: "${r.total_cents}", status: r.status.clone() }
+ }
+ 
+ @derive(http.Api)

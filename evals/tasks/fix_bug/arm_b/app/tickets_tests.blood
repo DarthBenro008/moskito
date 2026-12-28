@@ -1,0 +1,23 @@
+namespace app
+
+test "tickets CRUD" {
+    assert Tickets.Http.contract().endpoints.len() == 5
+    provide { std.sys.Host } {
+        provide { sql.sqlite.MemoryWith(.{}) } {
+            provide { moskito.db.TestDb(migrations(sql.Db.dialect())), moskito.web.Log.Stderr, moskito.web.Ids } {
+                provide { Tickets.Sql, Tickets.Http.App, http.Call.Loopback } {
+                    let api = Tickets.Http.Client { base: "http://local" }
+                    let first = api.create(Tickets.Input { title: "Login issue", status: "open", priority: 2 })?
+                    let second = api.create(Tickets.Input { title: "Billing fix", status: "closed", priority: 1 })?
+                    let _ = api.update(first.id, Tickets.Input { title: "Login timeout", status: "open", priority: 3 })?
+                    let updated = api.get(first.id)?
+                    assert updated.title == "Login timeout" && updated.priority == 3
+                    assert api.list(.Some("open"), .None)?.len() == 1
+                    assert api.list(.None, .Some(first.id))?[0].id == second.id
+                    api.remove(second.id)?
+                    assert (try api.get(second.id)) is .Err(http.ClientError.Response { status: 404, .. })
+                }
+            }
+        }
+    }
+}

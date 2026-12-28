@@ -1,0 +1,21 @@
+namespace app
+
+test "tasks CRUD" {
+    assert Tasks.Http.contract().endpoints.len() == 5
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.MemoryWith(.{}) } {
+            let _ = sql.migrate(migrations())?
+            provide { Tasks.Sql, Tasks.Http.App, http.Call.Loopback } {
+                let api = Tasks.Http.Client { base: "http://local" }
+                let made = api.create(Tasks.Input { title: "Draft", done: false })?
+                let _ = api.update(made.id, Tasks.Input { title: "Ship", done: true })?
+                let updated = api.get(made.id)?
+                assert updated.title == "Ship" && updated.done == true
+                assert api.list(.Some(made.id - 1))?[0].id == made.id
+                assert api.list(.Some(made.id))?.is_empty()
+                api.remove(made.id)?
+                assert (try api.get(made.id)) is .Err(http.ClientError.Response { status: 404, .. })
+            }
+        }
+    }
+}

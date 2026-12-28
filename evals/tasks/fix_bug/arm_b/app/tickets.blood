@@ -1,0 +1,78 @@
+namespace app
+
+@derive(sql.Row)
+struct Tickets.Row { id: i64, title: str, status: str, priority: i64 }
+
+@derive(std.Json)
+struct Tickets.Output { id: i64, title: str, status: str, priority: i64 }
+
+@derive(std.Json)
+struct Tickets.Input { title: str, status: str, priority: i64 }
+
+fn Tickets.Row.public(r: Tickets.Row) -> Tickets.Output {
+    Tickets.Output { id: r.id, title: r.title.clone(), status: r.status.clone(), priority: r.priority }
+}
+
+@derive(http.Api)
+service Tickets {
+    @moskito.effects(reads: "tickets")
+    @http.get(path: "/")
+    fn list(status: Option<str>, after: Option<i64>) -> Vec<Tickets.Output> fails { Database }
+
+    @moskito.effects(reads: "tickets")
+    @http.get(path: "/{id}")
+    fn get(id: i64) -> Tickets.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "tickets")
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: Tickets.Input) -> Tickets.Output fails { Database }
+
+    @moskito.effects(writes: "tickets")
+    @http.put(path: "/{id}")
+    @http.body(input)
+    fn update(id: i64, input: Tickets.Input) -> Tickets.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "tickets")
+    @http.delete(path: "/{id}", status: 204)
+    fn remove(id: i64) fails { std.NotFound, Database }
+}
+
+layer Tickets.Sql: Tickets needs { sql.Db, moskito.web.Log, moskito.web.RequestId, std.sys.Clock } {
+    fn list(status: Option<str>, after: Option<i64>) -> Vec<Tickets.Output> fails { Database } {
+        let rows = if status is .Some(st) {
+            stored(try sql"SELECT id, \"title\", \"status\", \"priority\" FROM \"tickets\" WHERE \"status\" = $st ORDER BY id LIMIT 100".query_as<Tickets.Row>())?
+        } else {
+            stored(try sql"SELECT id, \"title\", \"status\", \"priority\" FROM \"tickets\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<Tickets.Row>())?
+        }
+        [r.public() for r in rows]
+    }
+
+    fn get(id: i64) -> Tickets.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"SELECT id, \"title\", \"status\", \"priority\" FROM \"tickets\" WHERE id = $id".query_opt<Tickets.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn create(input: Tickets.Input) -> Tickets.Output fails { Database } {
+        stored(try sql"INSERT INTO \"tickets\"(\"title\", \"status\", \"priority\") VALUES(${input.title}, ${input.status}, ${input.priority}) RETURNING id, \"title\", \"status\", \"priority\"".returning_one<Tickets.Row>())?.public()
+    }
+
+    fn update(id: i64, input: Tickets.Input) -> Tickets.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"UPDATE \"tickets\" SET \"title\" = ${input.title}, \"priority\" = ${input.priority} WHERE id = $id RETURNING id, \"title\", \"status\", \"priority\"".returning_opt<Tickets.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn remove(id: i64) fails { std.NotFound, Database } {
+        if stored(try sql"DELETE FROM \"tickets\" WHERE id = $id".exec())? == 0 { fail std.NotFound {} }
+    }
+}
+
+fn Tickets.migration(dialect: sql.Dialect) -> sql.Migration {
+    sql.Migration {
+        version: 1,
+        name: "create_tickets",
+        up: "CREATE TABLE \"tickets\"(id ${moskito.db.generated_key(dialect)}, \"title\" TEXT NOT NULL, \"status\" TEXT NOT NULL, \"priority\" BIGINT NOT NULL);",
+    }
+}

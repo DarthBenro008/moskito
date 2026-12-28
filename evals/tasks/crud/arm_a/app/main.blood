@@ -1,0 +1,50 @@
+namespace app
+
+@derive(http.Api)
+service Root {
+    @http.get(path: "/")
+    fn health() -> str
+}
+
+layer Root.Live: Root {
+    fn health() -> str { "ok" }
+}
+
+@derive(Copy)
+struct Database {}
+impl http.Status for Database { fn status(_e: Self) -> u16 { 500 } }
+
+fn migrations() -> Vec<sql.Migration> {
+    []
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host } {
+        let db_path = std.sys.Env.var("DATABASE_PATH") ?? "app.db"
+        if std.os.args().get_cloned(0) == .Some("migrate") {
+            provide { sql.sqlite.Open(db_path, .{}) } { let _ = sql.migrate(migrations())? }
+            return 0
+        }
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 0
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("Set PORT to 1..65535.")
+            return 1
+        }
+        provide { sql.sqlite.Open(db_path, .{}) } { serve(port)? }
+        0
+    }
+}
+
+fn serve(port: u64) needs { std.sys.Host, sql.Db } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Root.Live, Root.Http.App } {
+        let listener = http.listen(port.to_u16())?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}
+
+test "health" {
+    assert Root.Http.contract().endpoints[0].path == "/"
+}

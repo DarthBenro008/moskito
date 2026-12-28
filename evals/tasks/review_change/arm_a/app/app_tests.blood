@@ -1,0 +1,28 @@
+namespace app
+
+test "customers CRUD" {
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.MemoryWith(.{}) } {
+            let _ = sql.migrate(migrations())?
+            provide { Customers.Sql, Customers.Http.App, http.Call.Loopback } {
+                let c = Customers.Http.Client { base: "http://local" }
+                let made = c.create(Customers.Input { name: "Ada", email: "ada@example.test", phone: "555-0100" })?
+                assert c.get(made.id)?.phone == "555-0100"
+                c.remove(made.id)?
+            }
+        }
+    }
+}
+
+test "orders CRUD" {
+    provide { std.sys.Clock.Live } {
+        provide { sql.sqlite.MemoryWith(.{}) } {
+            let _ = sql.migrate(migrations())?
+            provide { Orders.Sql, Orders.Http.App, http.Call.Loopback } {
+                let o = Orders.Http.Client { base: "http://local" }
+                let made = o.create(Orders.Input { customer_id: 1, total_cents: 1500, status: "paid" })?
+                assert o.get(made.id)?.total_cents == 1500
+            }
+        }
+    }
+}

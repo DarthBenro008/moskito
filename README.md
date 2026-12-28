@@ -171,6 +171,19 @@ posts.create  POST /posts  201
 
 Every command takes `--json`, with stable codes and exit statuses. The one exception is `dev`, which prints text. `moskito doctor` checks the toolchain, project, settings, database and port, and suggests a fix for what is wrong. No model, key or hosted service is involved: "AI-first" means easy to discover, run and verify.
 
+### Does it save tokens?
+
+For building something new, a lot. For changing an app that already exists, not yet. We gave Claude Haiku 5.5 the same four tasks in a Moskito project and in a plain Blood project with equally detailed notes, five times each, and checked every result with hidden tests.
+
+| Task | Plain Blood, tokens | Moskito, tokens | Moskito uses | Plain Blood passed | Moskito passed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Build a CRUD API | 4.05M | 500k | **88% fewer** | 5/5 | 5/5 |
+| Add a field to an existing app | 894k | 960k | 7% more | 4/5 | 5/5 |
+| Fix two bugs | 247k | 362k | 47% more | 5/5 | 5/5 |
+| Review a risky change | 224k | 250k | 12% more | 5/5 | 5/5 |
+
+Median tokens of the runs that passed, cached input included. Our goal for changes to an existing app is 25% fewer, and we miss it. Five runs show large differences, not small ones. Builds queued on a busy machine, which made some agents spend extra turns, most of all Moskito's in the second row; the one failure is a timeout on that machine. The review was repeated after we fixed a mistake in the task (first round: 18% more). [Method, raw results and what went wrong](evals/README.md).
+
 ## Limits and what's next
 
 - **Works today:** the workflow above, on SQLite and PostgreSQL. Only Linux has been run for `moskito.net`.
