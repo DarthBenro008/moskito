@@ -204,13 +204,17 @@ fn compile(project: Project) -> Application needs { std.sys.Fs, std.sys.Process,
         std.sys.Stdio.eprintln("moskito: first inspection of this project compiles all of it")
     }
     let check = blood(shadow, ["check"])?
-    if check.status != (std.sys.Exit.Code { code: 0 }) {
-        // Tests are not part of the API, and a breaking change breaks them first.
-        let places = [l.clone() for l in said(check).split("\n") if l.trim().starts_with("--> ")]
-        if places.is_empty() || places.any({ l => !l.contains("_tests.blood:") }) {
-            fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(check)) }
+    while check.status != (std.sys.Exit.Code { code: 0 }) {
+        // Tests are not part of the API, and a breaking change breaks them first. So leave the
+        // broken ones out of the copy, which gets them back next time.
+        let broken = [file_of(l) for l in said(check).split("\n") if l.trim().starts_with("--> ")]
+        let left_out = false
+        if broken.all({ f => f.ends_with("_tests.blood") }) {
+            for f in broken { if std.sys.Fs.exists("$shadow/$f")? { std.sys.Fs.remove("$shadow/$f")?; left_out = true } }
         }
+        if !left_out { fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(check)) } }
         std.sys.Stdio.eprintln("moskito: some tests do not compile; run moskito check")
+        check = blood(shadow, ["check"])?
     }
     std.sys.write_text("$shadow/.checked", "")?
 
@@ -456,6 +460,13 @@ fn run_in(dir: str, program: str, args: Vec<str>, limit: u64) -> std.sys.Output 
     std.sys.in_dir(mut cmd, dir)
     std.sys.timeout(mut cmd, limit)
     std.sys.Process.run_status(cmd)?
+}
+
+/// The file in a compiler's `--> file:line:column`.
+fn file_of(line: str) -> str {
+    let at = line.trim().replace("--> ", "")
+    let parts = at.split(":")
+    parts[0].clone()
 }
 
 fn said(out: std.sys.Output) -> str { out.stdout.concat(out.stderr).trim() }
