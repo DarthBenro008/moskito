@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: cli/cloudflare_smoke.sh [none|sqlite]. The parts can run side by side on different WORKER_PORTs.
+# Usage: cli/tests/cloudflare.sh [none|sqlite]. The parts can run side by side on different WORKER_PORTs.
 # Live end-to-end verification of `moskito generate cloudflare` under `wrangler dev --local`.
 # Covers: PostgreSQL refusal, --db none stateless Worker, and --db sqlite Durable Object CRUD,
 # filters, joins, unique 409, foreign-key 409 (PRAGMA foreign_keys = ON), and persistence across restart.
@@ -7,7 +7,7 @@ set -eu
 
 part=${1:-all}
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 W_PORT=${WORKER_PORT:-18862}
 W_INSP=${WORKER_INSPECTOR_PORT:-18863}
 

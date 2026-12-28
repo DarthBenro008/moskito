@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import wasmModule from './dist/worker.wasm';
-import { createHandler, createDurableObject } from '../../cloudflare/worker.mjs';
+import { createHandler, createDurableObject } from '../../packages/cloudflare/worker.mjs';
 
 export const PostsDO = createDurableObject(DurableObject, wasmModule);
 

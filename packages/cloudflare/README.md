@@ -28,7 +28,7 @@ This adds a `worker/` folder that serves `app/` as it is. Wrangler rebuilds the 
 
 **Migrations run by themselves here.** A Durable Object applies pending migrations on its first request after a deploy, destructive ones included, because no command can reach its database. Review them with `<app> db plan` before you deploy. If one fails, nothing of it is kept, requests answer 500 and the log says why.
 
-`moskito upgrade` also updates `worker/cloudflare/`.
+`moskito upgrade` also updates `vendor/cloudflare/`.
 
 ## Memory and trap contract
 
@@ -53,4 +53,4 @@ We tested both locally on `workerd`:
 - `RETURNING *` / `table.*` bypasses expression rewriting and fails with `sql.Error.Decode` rather than silently truncating integers outside `±(2^53 - 1)`; list columns explicitly in `RETURNING`.
 - `moskito.cloudflare` is strictly optional; packages that do not depend on it pay zero bytes.
 
-See [`examples/worker/README.md`](../examples/worker/README.md) for a complete runnable example.
+See [`examples/cloudflare/README.md`](../../examples/cloudflare/README.md) for a complete runnable example.

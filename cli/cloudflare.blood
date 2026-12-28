@@ -19,8 +19,8 @@ fn cloudflare(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.
     }
     p.original = read("workspace.blood")?
     let conflicts = Vec.new<str>()
-    if present("worker")? { conflicts.push("worker") }
-    if p.original.contains("\"worker\"") || p.original.contains("\"worker/cloudflare\"") { conflicts.push("workspace.blood") }
+    for dir in ["worker", "vendor/cloudflare"] { if present(dir)? { conflicts.push(dir.clone()) } }
+    if p.original.contains("\"worker\"") { conflicts.push("workspace.blood") }
     if !conflicts.is_empty() {
         fail Refusal { message: "Already exists: ${std.text.join(conflicts, ", ")}. Remove it before regenerating." }
     }
@@ -31,8 +31,8 @@ fn cloudflare(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.
     let existing = tail[0].clone()
     let rest = parts[1][existing.len()..parts[1].len()].clone()
     let sep = if existing.is_empty() { "" } else { ", " }
-    p.updated = parts[0].concat("members: [").concat(existing).concat(sep).concat("\"worker/cloudflare\", \"worker\"").concat(rest)
-    p.report.edits.push("workspace.blood members: add \"worker/cloudflare\", \"worker\"")
+    p.updated = parts[0].concat("members: [").concat(existing).concat(sep).concat("\"worker\"").concat(rest)
+    p.report.edits.push("workspace.blood members: add \"worker\"")
 
     let wname = worker_name(main_src)
     runtime(mut p, root, has_db)?
@@ -63,7 +63,7 @@ main = \"worker.mjs\"
 compatibility_date = \"2026-01-01\"
 
 [build]
-command = \"sh cloudflare/build.sh\"
+command = \"sh ../vendor/cloudflare/build.sh\"
 watch_dir = [\"../app\", \"src\"]
 $bindings")
     p.add("worker/package.json", "{
@@ -77,12 +77,12 @@ $bindings")
     p.add("worker/.gitignore", "dist/\n.wrangler/\nnode_modules/\n")
 }
 
-/// The part of `worker/` that belongs to Moskito.
+/// What a Worker needs from Moskito.
 fn runtime(mut p: Plan, root: str, has_db: bool) needs { std.sys.Fs } fails { Refusal } {
-    let manifest = read("$root/cloudflare/package.blood")?
-    p.add("worker/cloudflare/package.blood", if has_db { manifest } else { manifest.replace("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n", "") })
-    if has_db { p.add("worker/cloudflare/db.blood", read("$root/cloudflare/db.blood")?) }
-    for file in ["http.blood", "host.blood", "worker.mjs", "build.sh"] { p.add("worker/cloudflare/$file", read("$root/cloudflare/$file")?) }
+    let manifest = read("$root/packages/cloudflare/package.blood")?
+    p.add("vendor/cloudflare/package.blood", if has_db { manifest } else { manifest.replace("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n", "") })
+    if has_db { p.add("vendor/cloudflare/db.blood", read("$root/packages/cloudflare/db.blood")?) }
+    for file in ["http.blood", "host.blood", "worker.mjs", "build.sh"] { p.add("vendor/cloudflare/$file", read("$root/packages/cloudflare/$file")?) }
 }
 
 fn worker_name(main_src: str) -> str {
@@ -108,7 +108,7 @@ new_sqlite_classes = ["AppDO"]
 
 const WORKER_JS_SQLITE: str = r#"import { DurableObject } from 'cloudflare:workers';
 import wasmModule from './dist/worker.wasm';
-import { createDurableObject } from './cloudflare/worker.mjs';
+import { createDurableObject } from '../vendor/cloudflare/worker.mjs';
 
 export const AppDO = createDurableObject(DurableObject, wasmModule);
 
@@ -121,7 +121,7 @@ export default {
 "#
 
 const WORKER_JS_NONE: str = r#"import wasmModule from './dist/worker.wasm';
-import { createWorker } from './cloudflare/worker.mjs';
+import { createWorker } from '../vendor/cloudflare/worker.mjs';
 
 export default createWorker(wasmModule);
 "#

@@ -46,5 +46,5 @@ running, and its late answer is ignored) or `.Closed` (shutting down, or the job
 
 `run` keeps SIGINT and SIGTERM off its workers, so they reach the calling thread and a server there can
 drain. Threads you start yourself before `moskito.serve` do not have this protection, and a signal
-delivered to one of them ends the process at once. The [jobs example](../examples/jobs/main.blood)
+delivered to one of them ends the process at once. The [jobs example](../../examples/jobs/main.blood)
 combines both and its smoke test checks that every accepted job survives SIGTERM.

@@ -1,0 +1,1 @@
+Package { name: "engine", entry: "engine.main", deps: [Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }] }

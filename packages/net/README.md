@@ -2,7 +2,7 @@
 
 A small and fast HTTP/1.1 server for Blood 0.0.25. Add
 `Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }`.
-Run the [example](../examples/nethello/main.blood) with `blood run nethello.main`
+Run the [example](../../examples/engine/main.blood) with `blood run engine.main`
 and request `http://127.0.0.1:9204/`.
 
 ```blood
@@ -134,5 +134,5 @@ targets kqueue on macOS and WSAPoll on Windows (one thread). Only Linux has been
 0.0.25 has no BSD target.
 
 Run `blood test --skip-tag postgres`, `blood test --fuzz 500 -k "random header"`
-and `python3 net/live.py`. The live suite builds temporary fixtures on loopback
+and `python3 packages/net/live.py`. The live suite builds temporary fixtures on loopback
 ports 9221 to 9224. Add `--asan` to it with a matching Clang sanitizer runtime.

@@ -43,7 +43,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 /// The checkout this command was built in by `install.sh`, or the current directory.
 fn checkout() -> str needs { std.sys.Fs, std.sys.Process } {
     let root = parent(parent(std.sys.Process.self_path() ?? ""))
-    if std.sys.Fs.exists("$root/moskito/moskito.blood") ?? false { root } else { "." }
+    if std.sys.Fs.exists("$root/packages/moskito/moskito.blood") ?? false { root } else { "." }
 }
 
 fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sys.Env } fails { Usage, Refusal, std.sys.IoError } {
@@ -69,10 +69,8 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
         project(mut p, words[1], db, root)?
         if !p.report.dry_run {
             std.sys.Fs.create_dir(words[1])?
-            std.sys.Fs.create_dir("${words[1]}/app")?
-            std.sys.Fs.create_dir("${words[1]}/moskito")?
-            std.sys.Fs.create_dir("${words[1]}/web")?
-            if db != "none" { std.sys.Fs.create_dir("${words[1]}/db")? }
+            for dir in ["app", "vendor", "vendor/moskito", "vendor/web"] { std.sys.Fs.create_dir("${words[1]}/$dir")? }
+            if db != "none" { std.sys.Fs.create_dir("${words[1]}/vendor/db")? }
         }
     } else if words.len() >= 4 && words[0] == "generate" && words[1] == "resource" {
         let fs = fields(words.slice(3, words.len()), resources())?
@@ -99,7 +97,7 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
             defer std.sys.Fs.close(move fd) ?? ()
             std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
             if read("workspace.blood")? != p.original { fail Refusal { message: "workspace.blood changed. Review it and retry." } }
-            for dir in ["worker", "worker/src", "worker/cloudflare"] { std.sys.Fs.create_dir(dir)? }
+            for dir in ["worker", "worker/src", "vendor/cloudflare"] { std.sys.Fs.create_dir(dir)? }
             publish(p)?
             if read("workspace.blood")? != p.original { fail Refusal { message: "workspace.blood changed. Register worker manually." } }
             std.sys.Fs.write_atomic("workspace.blood", p.updated)?
@@ -113,11 +111,12 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
 /// Replace the copy of the framework in this project. Nothing in `app/` changes.
 fn upgrade(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let app = read("app/package.blood")?
+    if !present("vendor/moskito")? { fail Refusal { message: "No vendor/moskito here. Run this in a project made by moskito new." } }
     let fresh = Plan {}
     project(mut fresh, "app", if app.contains("\"sql.pg\"") { "postgres" } else if app.contains("\"sql.sqlite\"") { "sqlite" } else { "none" }, root)?
-    if present("worker/cloudflare")? { runtime(mut fresh, root, app.contains("\"sql.sqlite\""))? }
+    if present("vendor/cloudflare")? { runtime(mut fresh, root, app.contains("\"sql.sqlite\""))? }
     let paths = [x.replace("app/", "") for x in fresh.report.create]
-    for dir in ["moskito", "web", "db", "worker/cloudflare"] {
+    for dir in ["vendor/moskito", "vendor/web", "vendor/db", "vendor/cloudflare"] {
         for file in std.sys.Fs.list(dir) ?? [] {
             if !paths.contains("$dir/${file.name}") { p.report.edits.push("$dir/${file.name} is no longer part of Moskito. Delete it if you did not add it.") }
         }

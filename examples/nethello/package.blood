@@ -1,1 +1,0 @@
-Package { name: "nethello", entry: "nethello.main", deps: [Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }] }

@@ -63,33 +63,32 @@ test "a missing registration marker leaves the app intact" {
 test "upgrade replaces the framework and nothing else" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         fixture()?
-        for dir in ["src", "src/moskito", "src/web", "src/db", "db", "moskito"] { std.sys.Fs.create_dir(dir)? }
-        for file in ["LICENSE", "package.lock", "moskito/package.blood", "moskito/moskito.blood", "moskito/serve.blood", "web/package.blood", "web/web.blood",
-            "db/db.blood", "db/command.blood", "db/diff.blood", "db/plan.blood", "db/risk.blood", "db/schema.blood", "db/testing.blood"] {
+        for dir in ["src/packages/moskito", "src/packages/web", "src/packages/db", "vendor/db", "vendor/moskito"] { std.sys.Fs.make_dir_all(dir)? }
+        for file in ["LICENSE", "package.lock", "packages/moskito/package.blood", "packages/moskito/moskito.blood", "packages/moskito/serve.blood", "packages/web/package.blood", "packages/web/web.blood",
+            "packages/db/db.blood", "packages/db/command.blood", "packages/db/diff.blood", "packages/db/plan.blood", "packages/db/risk.blood", "packages/db/schema.blood", "packages/db/testing.blood"] {
             std.sys.write_text("src/$file", "new $file")?
         }
-        std.sys.write_text("db/db.blood", "old")?
-        std.sys.write_text("db/gone.blood", "old")?
-        std.sys.write_text("moskito/serve.blood", "new moskito/serve.blood")?
+        std.sys.write_text("vendor/db/db.blood", "old")?
+        std.sys.write_text("vendor/db/gone.blood", "old")?
+        std.sys.write_text("vendor/moskito/serve.blood", "new packages/moskito/serve.blood")?
         let main = read(MAIN)?
         let seen = run(["upgrade", "--moskito", "src", "--dry-run"])?
-        assert seen.edits.contains("replace db/db.blood") && !seen.edits.contains("replace moskito/serve.blood") && read("db/db.blood")? == "old"
+        assert seen.edits.contains("replace vendor/db/db.blood") && !seen.edits.contains("replace vendor/moskito/serve.blood") && read("vendor/db/db.blood")? == "old"
         let done = run(["upgrade", "--moskito", "src"])?
-        assert done.edits == seen.edits && read("db/db.blood")? == "new db/db.blood" && read("web/web.blood")? == "new web/web.blood"
-        assert read("db/gone.blood")? == "old" && read(MAIN)? == main && !present("package.lock")? && !present(".gitignore")?
+        assert done.edits == seen.edits && read("vendor/db/db.blood")? == "new packages/db/db.blood" && read("vendor/web/web.blood")? == "new packages/web/web.blood"
+        assert read("vendor/db/gone.blood")? == "old" && read(MAIN)? == main && !present("package.lock")? && !present(".gitignore")?
         let again = run(["upgrade", "--moskito", "src"])?
         assert again.edits.len() == 1
     }
 }
 
 fn cf_fixture(driver: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir("checkout")?
-    std.sys.Fs.create_dir("checkout/cloudflare")?
+    std.sys.Fs.make_dir_all("checkout/packages/cloudflare")?
     for f in ["package.blood", "http.blood", "host.blood", "db.blood", "worker.mjs", "build.sh"] {
-        std.sys.write_text("checkout/cloudflare/$f", "// $f\n")?
+        std.sys.write_text("checkout/packages/cloudflare/$f", "// $f\n")?
     }
-    std.sys.Fs.create_dir("app")?
-    std.sys.write_text("workspace.blood", "Workspace {\n    members: [\"app\", \"moskito\", \"web\"]\n}\n")?
+    for dir in ["app", "vendor"] { std.sys.Fs.create_dir(dir)? }
+    std.sys.write_text("workspace.blood", "Workspace {\n    members: [\"app\", \"vendor/*\"]\n}\n")?
     std.sys.write_text("app/package.blood", driver)?
     let mig = if driver == "" { "" } else { "pub fn migrations(_d: sql.Dialect) -> Vec<sql.Migration> { [] }\n" }
     std.sys.write_text(MAIN, "pub bundle App = {}\npub fn web() {}\n$mig@config.Config(env: \"DATABASE_PATH\") database_path: str = \"my_app.db\",\n")?
@@ -100,19 +99,19 @@ test "generate cloudflare previews and writes sqlite and stateless workers" {
         cf_fixture("\"sql.sqlite\"")?
         let before = read("workspace.blood")?
         let dry = run(["generate", "cloudflare", "--moskito", "checkout", "--dry-run"])?
-        assert dry.dry_run && dry.create.contains("worker/cloudflare/db.blood") && !present("worker")?
+        assert dry.dry_run && dry.create.contains("vendor/cloudflare/db.blood") && !present("worker")?
         assert read("workspace.blood")? == before
         let r = run(["generate", "cloudflare", "--moskito", "checkout"])?
-        assert r.ok && present("worker/src/main.blood")? && present("worker/cloudflare/db.blood")?
+        assert r.ok && present("worker/src/main.blood")? && present("vendor/cloudflare/db.blood")?
         assert read("worker/wrangler.toml")?.contains("name = \"my-app\"") && read("worker/wrangler.toml")?.contains("new_sqlite_classes = [\"AppDO\"]")
-        assert read("workspace.blood")?.contains("\"worker/cloudflare\", \"worker\"")
+        assert read("workspace.blood")?.contains("\"worker\"")
         let again = try { let _ = run(["generate", "cloudflare", "--moskito", "checkout"])?; false } catch { Refusal { .. } => true, e => fail e }
         assert again
     }
     provide { std.sys.MemFs, std.sys.Env.Test } {
         cf_fixture("")?
         let r = run(["generate", "cloudflare", "--moskito", "checkout"])?
-        assert r.ok && !present("worker/cloudflare/db.blood")?
+        assert r.ok && !present("vendor/cloudflare/db.blood")?
         assert read("worker/worker.mjs")?.contains("createWorker(wasmModule)")
         assert !read("worker/wrangler.toml")?.contains("durable_objects")
     }

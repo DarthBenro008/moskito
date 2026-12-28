@@ -1,0 +1,30 @@
+/// The smallest Moskito application: one typed route, and what every public API needs around it.
+namespace hello
+
+@derive(std.Json)
+struct Greeting { message: str }
+
+@derive(http.Api)
+service Greetings {
+    @http.get(path: "/hello/{id}")
+    fn hello(id: u64) -> Greeting
+}
+
+layer Greetings.Live: Greetings {
+    fn hello(id: u64) -> Greeting { Greeting { message: "Hello, $id!" } }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let contract = Greetings.Http.contract()
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, moskito.web.Log.Stderr, moskito.web.Ids,
+        Greetings.Live, Greetings.Http.App, moskito.StrictParams(contract), moskito.web.Stack(.{})
+    } { moskito.serve(8080, contract, .{})? }
+}
+
+test "a typed client calls the route without a network" {
+    provide { Greetings.Live, Greetings.Http.App, http.Call.Loopback } {
+        let client = Greetings.Http.Client { base: "http://local" }
+        assert client.hello(42)?.message == "Hello, 42!"
+    }
+}

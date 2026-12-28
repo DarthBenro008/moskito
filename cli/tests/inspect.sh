@@ -1,7 +1,7 @@
 #!/bin/sh
 # Inspects scaffolded projects and compares the report with a running app. Needs python3.
 set -eu
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
 pid=
 trap '[ -z "$pid" ] || { kill "$pid"; wait "$pid" || :; }; rm -rf "$dir"' EXIT
@@ -20,7 +20,7 @@ has() { grep -qF -- "$1" "$dir/out" || { echo "missing: $1"; cat "$dir/out"; exi
 json() { python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); $1" "$dir/out"; }
 
 "$cli" new blog --moskito "$root" > /dev/null
-cmp "$root/LICENSE" blog/moskito/LICENSE
+cmp "$root/LICENSE" blog/vendor/moskito/LICENSE
 cd blog
 run 0 inspect
 has '/  '

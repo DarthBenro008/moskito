@@ -27,7 +27,7 @@ Coding agents are the first priority. API consumption follows, then optional fea
 
 Use Blood’s native types, services, layers, declared dependencies and typed failures wherever practical. Prefer a single typed definition that feeds routing, validation, inspection, testing and documentation. Keep persistence models separate from public input and response types so adding a private column cannot silently publish it.
 
-The [HTTP experiment](../examples/router/main.blood) demonstrates a typed service, implementation layer, generated client and loopback test. Its [smoke test](../examples/router/smoke.sh) records Blood’s current handling of malformed numeric paths. The sections below describe the product we want. The [command reference](../cli/README.md) and the package READMEs describe what exists.
+The [HTTP experiment](../examples/hello/main.blood) demonstrates a typed service, implementation layer, generated client and loopback test. Its [smoke test](../examples/hello/smoke.sh) records Blood’s current handling of malformed numeric paths. The sections below describe the product we want. The [command reference](../cli/README.md) and the package READMEs describe what exists.
 
 ## 3. First complete workflow
 

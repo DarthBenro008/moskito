@@ -239,7 +239,7 @@ console.log('worker ok: Durable Object SQLite persisted exact 64-bit ints across
 EOF
 
 # 5. 100,000-request soak test watching Wasm linear memory (no leak!) + trap re-instantiation
-WASM_PATH="$here/dist/worker.wasm" WORKER_JS="$root/cloudflare/worker.mjs" node - <<'EOF'
+WASM_PATH="$here/dist/worker.wasm" WORKER_JS="$root/packages/cloudflare/worker.mjs" node - <<'EOF'
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';

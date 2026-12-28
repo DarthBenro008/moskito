@@ -1,9 +1,9 @@
 # Moskito on Cloudflare Workers
 
-A minimal Moskito application (`examples/worker/app/app.blood`) using the standard `moskito.web.Stack` (request IDs, JSON request logging, security headers, 500 redaction) and `moskito.StrictParams`, compiled unchanged to both:
+A minimal Moskito application (`examples/cloudflare/app/app.blood`) using the standard `moskito.web.Stack` (request IDs, JSON request logging, security headers, 500 redaction) and `moskito.StrictParams`, compiled unchanged to both:
 
 1. **Cloudflare Workers (`wasm32-unknown-unknown`)** — stateless routes + Durable Object SQLite (`PostsDO`) with `moskito.db.migrate`, real transactional rollback, and lossless 64-bit integers.
-2. **Native server (`examples/worker/native/`)** — the exact same typed `@derive(http.Api)` service on `moskito.serve` + `sql.sqlite`.
+2. **Native server (`examples/cloudflare/native/`)** — the exact same typed `@derive(http.Api)` service on `moskito.serve` + `sql.sqlite`.
 
 To add Cloudflare support to your own `moskito new` project directly, run `moskito generate cloudflare` (see [`cli/README.md`](../../cli/README.md)).
 
@@ -16,7 +16,7 @@ To add Cloudflare support to your own `moskito new` project directly, run `moski
 ## Quick start (local)
 
 ```sh
-cd examples/worker
+cd examples/cloudflare
 WRANGLER_SEND_METRICS=false npm install
 npm run dev
 ```
@@ -35,7 +35,7 @@ curl http://127.0.0.1:8787/posts/1
 ## Verify parity, persistence, trap recovery, and 100k soak
 
 ```sh
-examples/worker/smoke.sh
+examples/cloudflare/smoke.sh
 ```
 
 `smoke.sh` builds both targets, starts `wrangler dev --local` and the native server on ports `18856`–`18858`, verifies HTTP and `changes()` parity, checks 1,000 concurrent unique `X-Request-Id`s, 500 log-only causes, trap recovery without stale state, Durable Object SQLite persistence across restart, and runs a 100,000-request memory soak test in Node.

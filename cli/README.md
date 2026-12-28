@@ -12,7 +12,7 @@ moskito call GET /posts             # in another terminal
 moskito check && moskito test
 ```
 
-`new` accepts `--moskito <checkout>`, defaulting to `MOSKITO_ROOT`, then the checkout that `install.sh` built from, then the current directory. Blood path dependencies must belong to the workspace. Until Moskito is published, new projects get a source snapshot of the required packages and the matching Blood dependencies from the checkout's lockfile. The copied `moskito/LICENSE` is Moskito's MIT notice. Commit these with the app. To update them later, commit your work, then run `moskito upgrade` in the project: it replaces only `moskito/`, `web/` and `db/`, and lists every file first with `--dry-run`.
+`new` accepts `--moskito <checkout>`, defaulting to `MOSKITO_ROOT`, then the checkout that `install.sh` built from, then the current directory. Blood path dependencies must belong to the workspace. Until Moskito is published, new projects get a source snapshot of the required packages and the matching Blood dependencies from the checkout's lockfile. The copied `vendor/moskito/LICENSE` is Moskito's MIT notice. Commit these with the app. To update them later, commit your work, then run `moskito upgrade` in the project: it replaces only `vendor/`, and lists every file first with `--dry-run`.
 
 - `--db sqlite` (default) uses the file `DATABASE_PATH`, named after the project unless set.
 - `--db postgres` needs `DATABASE_URL`. Generated database tests need `TEST_DATABASE_URL`, a disposable database ending in `_test`. Without one, `moskito test` skips them.
@@ -20,9 +20,9 @@ moskito check && moskito test
 
 `AGENTS.md` in the project tells coding agents which commands to use and how the code is organized. Edit it as you like; `upgrade` leaves it alone.
 
-Every app answers `GET /` on loopback, and comes with request IDs, one JSON log line per request and security headers ([`moskito.web`](../web/web.blood)). `Settings` in `app/main.blood` holds its configuration, read from the environment or `.env` with Blood's `config` package: a wrong value stops the server with a message that names the setting and never prints a secret.
+Every app answers `GET /` on loopback, and comes with request IDs, one JSON log line per request and security headers ([`moskito.web`](../packages/web/web.blood)). `Settings` in `app/main.blood` holds its configuration, read from the environment or `.env` with Blood's `config` package: a wrong value stops the server with a message that names the setting and never prints a secret.
 
-A server never changes the schema. With migrations pending it refuses to start and names them. `db plan` and `db migrate` are part of the app, so a deployed binary can run them too ([details](../db/README.md)).
+A server never changes the schema. With migrations pending it refuses to start and names them. `db plan` and `db migrate` are part of the app, so a deployed binary can run them too ([details](../packages/db/README.md)).
 
 ## Resources
 
@@ -55,7 +55,7 @@ Generate from the workspace root. Keep the five indented `// moskito:` lines in 
 | `moskito dev` | Builds, applies pending migrations, serves, and does it again when a `.blood` file, `.env` or `package.lock` changes |
 | `moskito call <METHOD> </path> [--body JSON] [--header 'Name: value']` | Sends one request to the running `dev`, or to the app started just for it |
 | `moskito routes`, `moskito explain <route id or resource>` | The table and the detail view of [`inspect`](#inspect) |
-| `moskito db <args>` | Runs the app's own [`db` commands](../db/README.md), such as `db plan` and `db migrate` |
+| `moskito db <args>` | Runs the app's own [`db` commands](../packages/db/README.md), such as `db plan` and `db migrate` |
 | `moskito check` | `blood check`, `blood lint` and, with an `openapi.json`, [`api diff`](#api-contract). Runs and reports all of them |
 | `moskito test [args]` | `blood test`. Skips the PostgreSQL tests, and says so, when `TEST_DATABASE_URL` is not set |
 | `moskito doctor` | Checks Blood, clang, the project, its dependencies, settings, database and port, with a fix for each problem |
@@ -108,8 +108,8 @@ A change is **breaking** when a client that worked before can fail or silently g
 
 ## Cloudflare Workers
 
-`moskito generate cloudflare [--moskito <checkout>] [--dry-run] [--json]` adds a `worker/` folder that serves the project's `app/` on Cloudflare Workers, with its data in a SQLite Durable Object. Run it with `cd worker && npm install && npm run dev`. PostgreSQL projects are refused. See [`cloudflare/README.md`](../cloudflare/README.md), above all on migrations.
+`moskito generate cloudflare [--moskito <checkout>] [--dry-run] [--json]` adds a `worker/` folder that serves the project's `app/` on Cloudflare Workers, with its data in a SQLite Durable Object. Run it with `cd worker && npm install && npm run dev`. PostgreSQL projects are refused. See [`packages/cloudflare/README.md`](../packages/cloudflare/README.md), above all on migrations.
 
 ## Tests
 
-Run `cli/smoke.sh` for SQLite, `cli/smoke.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/inspect_smoke.sh` checks `inspect` against a running app, and `cli/commands_smoke.sh` the everyday commands (both need `python3`). The latter takes `use`, `check`, `dev` or `drivers` to run one part. `cli/cloudflare_smoke.sh` verifies `moskito generate cloudflare` end to end under `wrangler dev --local`.
+Run `cli/tests/new.sh` for SQLite, `cli/tests/new.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/tests/inspect.sh` checks `inspect` against a running app, and `cli/tests/commands.sh` the everyday commands (both need `python3`). The latter takes `use`, `check`, `dev` or `drivers` to run one part. `cli/tests/cloudflare.sh` verifies `moskito generate cloudflare` end to end under `wrangler dev --local`.

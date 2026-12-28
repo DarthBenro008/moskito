@@ -2,7 +2,7 @@
 # Uses each everyday command on generated apps. Pass one part to run only that: use, check, dev or
 # drivers (which needs no PostgreSQL). Needs python3.
 set -eu
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
 dev=
 trap '[ -z "$dev" ] || kill "$dev" || :; [ -z "$dev" ] || wait "$dev" || :; pkill -KILL -f "$dir/cache" || :; rm -rf "$dir"' EXIT

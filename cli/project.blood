@@ -5,10 +5,10 @@ const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
     for file in ["moskito/package", "moskito/moskito", "moskito/serve", "web/package", "web/web"] {
-        p.add("$name/$file.blood", read("$root/$file.blood")?)
+        p.add("$name/vendor/$file.blood", read("$root/packages/$file.blood")?)
     }
     // The copied source is MIT licensed, so its notice travels with it.
-    p.add("$name/moskito/LICENSE", read("$root/LICENSE")?)
+    p.add("$name/vendor/moskito/LICENSE", read("$root/LICENSE")?)
     let lock = read("$root/package.lock")?
     let entries = lock.split("    LockedDep {")
     let selected = "Lock {\n  deps: [\n"
@@ -24,7 +24,6 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
     p.add("$name/AGENTS.md", if db == "none" { GUIDE.clone() } else { GUIDE.concat(GUIDE_DATA) })
     p.add("$name/CLAUDE.md", "@AGENTS.md\n")
     let pg = db == "postgres"
-    let members = ""
     let grant = ""
     let deps = ""
     let errors = ""
@@ -38,17 +37,16 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
     let needs_db = ""
     if db != "none" {
         for file in ["db", "command", "diff", "plan", "risk", "schema", "testing"] {
-            p.add("$name/db/$file.blood", read("$root/db/$file.blood")?)
+            p.add("$name/vendor/db/$file.blood", read("$root/packages/db/$file.blood")?)
         }
         // The checkout's db test dependencies would pull in both drivers.
-        p.add("$name/db/package.blood", r#"Package {
+        p.add("$name/vendor/db/package.blood", r#"Package {
     name: "moskito.db"
     caps: [.Clock, .Stdio]
     deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
 }
 "#)
         p.add("$name/app/database.blood", DATABASE.clone())
-        members = ", \"db\""
         let driver = if pg { "pg" } else { "sqlite" }
         let impl_name = if pg { "pg" } else { "bsqlite" }
         let caps = if pg { "[.Clock, .Fs, .Net, .Random]" } else { "[.Clock, .Fs, .Stdio]" }
@@ -77,7 +75,7 @@ pub fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
     }
     p.add("$name/workspace.blood", "Workspace {
     toolchain: \"${pinned(lock)}\"
-    members: [\"app\", \"moskito\", \"web\"$members]
+    members: [\"app\", \"vendor/*\"]
     grants: [
         Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }
         Grant { via: [\"http\", \"tls\"], caps: [.Fs] }
@@ -211,7 +209,7 @@ fn stored<T>(move r: Result<T, sql.Error>) -> T needs { moskito.web.Log, moskito
 
 const GUIDE: str = r#"# Working on this project
 
-A backend in [Blood](https://github.com/anomalyco/blood) with Moskito. Your code is in `app/`. `moskito/`, `web/` and `db/` are copies of the framework: do not edit them, `moskito upgrade` replaces them.
+A backend in [Blood](https://github.com/anomalyco/blood) with Moskito. Your code is in `app/`. `vendor/` is a copy of the framework: do not edit it, `moskito upgrade` replaces it.
 
 | To | Run |
 | --- | --- |

@@ -17,14 +17,14 @@ jobs:
         run:
           - blood check && blood lint
           - blood test
-          - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/router/smoke.sh
-          - python3 net/live.py
-          - cli/smoke.sh
-          - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/smoke.sh
-          - cli/smoke.sh none
-          - cli/inspect_smoke.sh
-          - cli/commands_smoke.sh
-          - cli/package_smoke.sh
+          - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/hello/smoke.sh
+          - python3 packages/net/live.py
+          - cli/tests/new.sh
+          - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/tests/new.sh
+          - cli/tests/new.sh none
+          - cli/tests/inspect.sh
+          - cli/tests/commands.sh
+          - cli/tests/package.sh
           - MOSKITO_BIN=/tmp/bin ./install.sh && /tmp/bin/moskito new demo --db none
     services:
       postgres:
@@ -60,6 +60,6 @@ jobs:
           sh /tmp/blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: blood pkg fetch
-      - run: cd examples/worker && npm install --no-audit --no-fund
-      - run: examples/worker/smoke.sh
-      - run: cli/cloudflare_smoke.sh
+      - run: cd examples/cloudflare && npm install --no-audit --no-fund
+      - run: examples/cloudflare/smoke.sh
+      - run: cli/tests/cloudflare.sh

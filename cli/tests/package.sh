@@ -2,7 +2,7 @@
 # Adds every package to a plain Blood app with Blood's package manager, from the last commit here,
 # and checks that each compiles with only the access the README tells people to grant.
 set -eu
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="$dir/cache"
@@ -36,7 +36,7 @@ EOF
 blood pkg add http --caps $http >/dev/null
 blood pkg add sql --caps Clock >/dev/null
 rev=$(git -C "$root" rev-parse HEAD)
-add() { blood pkg add "file://$root" --rev "$rev" --path "$1" --name "$2" --caps "$3" >/dev/null; }
+add() { blood pkg add "file://$root" --rev "$rev" --path "packages/$1" --name "$2" --caps "$3" >/dev/null; }
 add moskito moskito $http
 add web moskito.web $http,Stdio
 add db moskito.db Clock,Stdio

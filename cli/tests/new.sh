@@ -2,7 +2,7 @@
 # Default SQLite. Set DATABASE_URL to a disposable PostgreSQL database ending in _test,
 # or pass none to exercise a standalone HTTP project.
 set -eu
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
 pid=
 stop() { kill "$pid"; wait "$pid"; pid=; }

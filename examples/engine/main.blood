@@ -1,4 +1,4 @@
-namespace nethello
+namespace engine
 
 layer Hello: moskito.net.Handler {
     fn handle(_method: [u8], target: [u8], _head: [u8], _body: [u8]) -> moskito.net.Response {

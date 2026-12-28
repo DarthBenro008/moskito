@@ -1,4 +1,4 @@
-"""Run python3 net/live.py [--asan]. Test a disposable Blood fixture on both backends, with and without workers."""
+"""Run python3 packages/net/live.py [--asan]. Test a disposable Blood fixture on both backends, with and without workers."""
 import concurrent.futures
 import email.utils
 import os
