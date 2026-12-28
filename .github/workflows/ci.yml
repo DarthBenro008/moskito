@@ -1,0 +1,41 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+env:
+  BLOOD_VERSION: 0.0.25
+  BLOOD_CPU: generic
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - blood check && blood lint
+          - blood test
+          - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/router/smoke.sh
+          - python3 net/live.py
+          - cli/smoke.sh
+          - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/smoke.sh
+          - cli/smoke.sh none
+          - MOSKITO_BIN=/tmp/bin ./install.sh && /tmp/bin/moskito new demo --db none
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: moskito, POSTGRES_DB: moskito_test }
+        ports: ["55432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o /tmp/blood.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/blood.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: PGPASSWORD=moskito createdb -h 127.0.0.1 -p 55432 -U postgres moskito_db_test
+      - run: ${{ matrix.run }}

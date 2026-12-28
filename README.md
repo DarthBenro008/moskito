@@ -16,6 +16,12 @@ An AI-first, batteries-included backend framework for Blood. Early development: 
 
 Each package is separate. An application compiles only what it uses.
 
+Install [Blood](https://github.com/anomalyco/blood#get-started) and Clang, then build the `moskito` command from a checkout. To update it, pull and run the script again:
+
+```sh
+./install.sh
+```
+
 ```sh
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
 blood run posts.main -- inspect     # routes, inputs, errors and declared effects as JSON
