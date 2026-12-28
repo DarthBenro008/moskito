@@ -1,0 +1,57 @@
+namespace moskito.cli
+
+test "names stay in one path component and avoid keywords" {
+    validate("post_2")?
+    for name in ["", "../x", "a/b", "1a", "a-b", "fn", "service", "true", "x\""] {
+        assert (try validate(name)).is_err()
+    }
+}
+
+test "fields require a unique name and a supported type" {
+    assert fields(["title:string", "body:text", "live:bool", "score:float", "count:int"])?.len() == 5
+    assert (try fields(["id:int"])).is_err()
+    assert (try fields(["x:int", "x:text"])).is_err()
+    assert (try fields(["x:date"])).is_err()
+    assert (try fields(["x:int:bool"])).is_err()
+    assert (try fields(["x);:text"])).is_err()
+}
+
+fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir("app")?
+    std.sys.write_text("app/package.blood", "\"sql.sqlite\"")?
+    std.sys.write_text(MAIN, "\n    // moskito:routes\n    // moskito:services\n    // moskito:handlers\n        // moskito:layers\n        // moskito:migrations\n")?
+}
+
+test "dry run previews every insertion without changing the project" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture()?
+        let before = read(MAIN)?
+        let r = run(["generate", "resource", "posts", "title:string", "--dry-run"])?
+        assert r.dry_run && r.create.len() == 2 && r.edits.len() == 5
+        assert read(MAIN)? == before
+        assert std.sys.Fs.list("app")?.len() == 2
+    }
+}
+
+test "a collision on the last file prevents every write" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture()?
+        let before = read(MAIN)?
+        std.sys.write_text("app/posts_tests.blood", "keep")?
+        let refused = try { let _ = run(["generate", "resource", "posts", "title:string"])?; false } catch { Refusal { .. } => true, e => fail e }
+        assert refused
+        assert !present("app/posts.blood")?
+        assert read("app/posts_tests.blood")? == "keep" && read(MAIN)? == before
+    }
+}
+
+test "a missing registration marker leaves the app intact" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        fixture()?
+        let before = read(MAIN)?.replace("// moskito:layers", "// custom")
+        std.sys.write_text(MAIN, before)?
+        let r: Option<Report> = try run(["generate", "resource", "posts", "title:string"])
+        assert r.is_none()
+        assert read(MAIN)? == before && std.sys.Fs.list("app")?.len() == 2
+    }
+}

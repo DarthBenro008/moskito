@@ -1,0 +1,132 @@
+namespace moskito.cli
+
+fn template(name: str, api: str, fs: Vec<Field>, version: u64) -> str {
+    let members = std.text.join(["${f.name}: ${f.ty}" for f in fs], ", ")
+    let copy_attr = if members.contains(": str") { "" } else { "Copy, " }
+    let columns = std.text.join(["\\\"${f.name}\\\"" for f in fs], ", ")
+    let values = std.text.join([r#"${input."#.concat(f.name).concat("}") for f in fs], ", ")
+    let assignments = std.text.join(["\\\"${f.name}\\\" = ".concat(r#"${input."#).concat(f.name).concat("}") for f in fs], ", ")
+    let ddl = std.text.join(["\\\"${f.name}\\\" ${f.sql_type} NOT NULL" for f in fs], ", ")
+    let mapping = std.text.join(["${f.name}: r.${f.name}".concat(if f.ty == "str" { ".clone()" } else { "" }) for f in fs], ", ")
+    r#"namespace app
+
+@derive(COPYsql.Row)
+struct SERVICE.Row { id: i64, MEMBERS }
+
+@derive(COPYstd.Json)
+struct SERVICE.Output { id: i64, MEMBERS }
+
+@derive(COPYstd.Json)
+struct SERVICE.Input { MEMBERS }
+
+fn SERVICE.Row.public(r: SERVICE.Row) -> SERVICE.Output {
+    SERVICE.Output { id: r.id, MAPPING }
+}
+
+@derive(http.Api, moskito.Effects)
+service SERVICE {
+    /// Up to 100 rows in id order. For the next page, pass the last id as `after`.
+    @moskito.effects(reads: "RESOURCE")
+    @http.get(path: "/")
+    fn list(after: Option<i64>) -> Vec<SERVICE.Output> fails { Database }
+
+    @moskito.effects(reads: "RESOURCE")
+    @http.get(path: "/{id}")
+    fn get(id: i64) -> SERVICE.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "RESOURCE")
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database }
+
+    @moskito.effects(writes: "RESOURCE")
+    @http.put(path: "/{id}")
+    @http.body(input)
+    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "RESOURCE")
+    @http.delete(path: "/{id}", status: 204)
+    fn remove(id: i64) fails { std.NotFound, Database }
+}
+
+layer SERVICE.Sql: SERVICE needs { sql.Db } {
+    fn list(after: Option<i64>) -> Vec<SERVICE.Output> fails { Database } {
+        let rows = sql"SELECT id, COLUMNS FROM \"RESOURCE\" WHERE id > ${after ?? 0} ORDER BY id LIMIT 100".query_as<SERVICE.Row>() ?? fail Database {}
+        [r.public() for r in rows]
+    }
+
+    fn get(id: i64) -> SERVICE.Output fails { std.NotFound, Database } {
+        let found = sql"SELECT id, COLUMNS FROM \"RESOURCE\" WHERE id = $id".query_opt<SERVICE.Row>() ?? fail Database {}
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database } {
+        let row = sql"INSERT INTO \"RESOURCE\"(COLUMNS) VALUES(VALUES_BOUND) RETURNING id, COLUMNS".returning_one<SERVICE.Row>() ?? fail Database {}
+        row.public()
+    }
+
+    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { std.NotFound, Database } {
+        let found = sql"UPDATE \"RESOURCE\" SET ASSIGNMENTS WHERE id = $id RETURNING id, COLUMNS".returning_opt<SERVICE.Row>() ?? fail Database {}
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn remove(id: i64) fails { std.NotFound, Database } {
+        let count = sql"DELETE FROM \"RESOURCE\" WHERE id = $id".exec() ?? fail Database {}
+        if count == 0 { fail std.NotFound {} }
+    }
+}
+
+fn SERVICE.migration(dialect: sql.Dialect) -> sql.Migration {
+    sql.Migration {
+        version: VERSION,
+        name: "create_RESOURCE",
+        up: "CREATE TABLE \"RESOURCE\"(id ${moskito.db.generated_key(dialect)}, DDL);",
+    }
+}
+"#
+    .replace("COPY", copy_attr).replace("SERVICE", api).replace("RESOURCE", name)
+    .replace("MEMBERS", members).replace("COLUMNS", columns).replace("VALUES_BOUND", values)
+    .replace("ASSIGNMENTS", assignments).replace("DDL", ddl).replace("MAPPING", mapping).replace("VERSION", "$version")
+}
+
+fn tests(name: str, api: str, fs: Vec<Field>, pg: bool) -> str {
+    let sample = std.text.join(["${f.name}: ${f.sample}" for f in fs], ", ")
+    let changed = std.text.join(["${f.name}: ${f.changed}" for f in fs], ", ")
+    let same = std.text.join(["updated.${f.name} == ${f.changed}" for f in fs], " && ")
+    let tag = if pg { "@tag(\"postgres\")\n" } else { "" }
+    let setup = if pg { r#"provide { std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("TEST_DATABASE_URL") else {
+            std.sys.Stdio.eprintln("Set TEST_DATABASE_URL to a disposable database, or pass --skip-tag postgres.")
+            assert false
+            return
+        }
+        assert url.split("?")[0].ends_with("_test")
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?"# } else {
+        "provide { std.sys.Clock.Live } {\n        provide { sql.sqlite.MemoryWith(.{}) } {\n            let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?"
+    }
+    "namespace app
+
+${tag}test \"$name CRUD\" {
+    assert $api.Http.contract().endpoints.len() == 5
+    $setup
+            provide { $api.Sql, $api.Http.App, http.Call.Loopback } {
+                let api = $api.Http.Client { base: \"http://local\" }
+                let made = api.create($api.Input { $sample })?
+                let _ = api.update(made.id, $api.Input { $changed })?
+                let updated = api.get(made.id)?
+                assert $same
+                assert api.list(.Some(made.id - 1))?[0].id == made.id
+                assert api.list(.Some(made.id))?.is_empty()
+                api.remove(made.id)?
+                assert (try api.get(made.id)) is .Err(http.ClientError.Response { status: 404, .. })
+            }
+        }
+    }
+}
+"
+}

@@ -1,0 +1,1 @@
+Package { name: "moskito.cli", entry: "moskito.cli.main" }

@@ -1,0 +1,88 @@
+namespace moskito.cli
+
+struct Field { name: str, ty: str, sql_type: str, sample: str, changed: str }
+
+fn validate(name: str) fails { Usage } {
+    let keywords = " as fn if in is all for let mut pub try copy else enum fail fork from impl loop move priv prop race self test type view break catch const defer fails layer match needs quote recur scope trait where while assert bundle extern linear region return struct default ensures provide service continue errdefer requires namespace shareable true false "
+    let valid = !name.is_empty() && name.len() <= 63 && !keywords.contains(" $name ")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !(i > 0 && (b == 95 || (b >= 48 && b <= 57))) { valid = false }
+    }
+    if !valid { fail Usage { message: "Invalid name '$name'. Use 1-63 lowercase ASCII letters, digits or underscores, starting with a letter. Avoid Blood keywords." } }
+}
+
+fn fields(args: Vec<str>) -> Vec<Field> fails { Usage } {
+    let result = Vec.new<Field>()
+    let names: Vec<str> = ["id"]
+    for arg in args {
+        let parts = arg.split(":")
+        let message = "Invalid '$arg'. Use field:string, text, bool, int or float."
+        if parts.len() != 2 { fail Usage { message } }
+        let name = parts[0].clone()
+        validate(name)?
+        if names.contains(name) { fail Usage { message: "Duplicate field '$name'. Use distinct names and omit the generated id." } }
+        names.push(name.clone())
+        let (ty, sql_type, sample, changed) = match parts[1] {
+            "string" | "text" => ("str", "TEXT", "\"sample\"", "\"changed\""),
+            "bool" => ("bool", "BOOLEAN", "true", "false"),
+            "int" => ("i64", "BIGINT", "42", "43"),
+            "float" => ("f64", "DOUBLE PRECISION", "1.5", "2.5"),
+            _ => fail Usage { message },
+        }
+        result.push(Field { name, ty, sql_type, sample, changed })
+    }
+    result
+}
+
+fn resource(mut p: Plan, name: str, fs: Vec<Field>) needs { std.sys.Fs } fails { Usage, Refusal, std.sys.IoError } {
+    validate(name)?
+    let reserved: Vec<str> = ["main", "health", "root", "database", "schema_migrations", "tests", "vec", "option", "result", "self"]
+    if reserved.contains(name) || name.starts_with("sqlite_") || name.ends_with("_tests") || name.ends_with("_spec") {
+        fail Usage { message: "Reserved resource '$name'. Choose another name." }
+    }
+    if !present(MAIN)? { fail Refusal { message: "Run from the project root containing $MAIN." } }
+    if !(std.sys.Fs.stat("app")?.kind is .Dir) || !(std.sys.Fs.stat(MAIN)?.kind is .File) {
+        fail Refusal { message: "Use a regular $MAIN without symlinks." }
+    }
+    let manifest = read("app/package.blood")?
+    let pg = manifest.contains("\"sql.pg\"")
+    if !pg && !manifest.contains("\"sql.sqlite\"") { fail Refusal { message: "Persistent resources require new --db sqlite or --db postgres." } }
+    if pg {
+        for f in fs {
+            if " tableoid xmin cmin xmax cmax ctid ".contains(" ${f.name} ") {
+                fail Usage { message: "PostgreSQL reserves ${f.name}. Choose a different column." }
+            }
+        }
+    }
+    let api = std.text.ascii_upper_str(name[0..1].clone()).concat(name[1..name.len()].clone())
+    let source = "app/$name.blood"
+    let spec = "app/${name}_tests.blood"
+    let conflicts = Vec.new<str>()
+    for path in [source.clone(), spec.clone()] { if present(path)? { conflicts.push(path.clone()) } }
+    p.original = read(MAIN)?
+    if p.original.contains("fn $name(") || p.original.contains("path: \"/$name\"") { conflicts.push(MAIN.clone()) }
+    if !conflicts.is_empty() {
+        fail Refusal { message: "Already exists: ${std.text.join(conflicts, ", ")}. Choose a different resource." }
+    }
+    p.updated = p.original.clone()
+    let version = p.original.split(".migration(_dialect)").len()
+    p.add(move source, template(name, api, fs, version))
+    p.add(move spec, tests(name, api, fs, pg))
+    let signature = "fn $name(mut r: http.At<$api.Http.Routes>) -> http.Response"
+    insert(mut p, "routes", "    @http.mount(path: \"/$name\")\n    $signature")?
+    insert(mut p, "services", "    $api,")?
+    insert(mut p, "handlers", "    $signature { $api.Http.handle(mut r) }")?
+    insert(mut p, "migrations", "        $api.migration(_dialect),")?
+    insert(mut p, "layers", "        $api.Sql,")?
+}
+
+fn insert(mut p: Plan, key: str, line: str) fails { Refusal } {
+    let indent = if key == "layers" || key == "migrations" { "        " } else { "    " }
+    let marker = "\n${indent}// moskito:$key\n"
+    if p.updated.split(marker).len() != 2 {
+        fail Refusal { message: "Restore exactly one // moskito:$key marker in $MAIN with its original indentation." }
+    }
+    p.updated = p.updated.replace(marker, "\n$line$marker")
+    p.report.edits.push("$MAIN before // moskito:$key\n$line")
+}

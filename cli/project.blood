@@ -1,0 +1,129 @@
+namespace moskito.cli
+
+const MAIN: str = "app/main.blood"
+const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
+
+fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
+    for file in ["package", "moskito", "effects", "inspect", "serve"] {
+        p.add("$name/moskito/$file.blood", read("$root/moskito/$file.blood")?)
+    }
+    let lock = read("$root/package.lock")?
+    let entries = lock.split("    LockedDep {")
+    let selected = "Lock {\n  deps: [\n"
+    for i in 1..entries.len() {
+        let entry = entries[i].split("    }")[0].clone()
+        let dep = entry.split("\"").get_cloned(1) ?? ""
+        if (db != "postgres" && (dep == "sql.pg" || dep == "pg" || dep == "pool")) ||
+           (db != "sqlite" && (dep == "sql.sqlite" || dep == "bsqlite")) || (db == "none" && dep == "sql") { continue }
+        selected.push("    LockedDep {$entry    }\n")
+    }
+    p.add("$name/package.lock", selected.concat("  ]\n}\n"))
+    let members = ""
+    let grant = ""
+    let deps = ""
+    let errors = ""
+    let start = "serve(port)?"
+    let setup = ""
+    let shared = ""
+    let needs_db = ""
+    if db != "none" {
+        p.add("$name/db/db.blood", read("$root/db/db.blood")?)
+        // The checkout's db test dependencies would pull in both drivers.
+        p.add("$name/db/package.blood", r#"Package {
+    name: "moskito.db"
+    caps: [.Clock]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
+}
+"#)
+        members = ", \"db\""
+        let pg = db == "postgres"
+        let driver = if pg { "pg" } else { "sqlite" }
+        let impl_name = if pg { "pg" } else { "bsqlite" }
+        let caps = if pg { "[.Clock, .Fs, .Net, .Random]" } else { "[.Clock, .Fs, .Stdio]" }
+        grant = "\n        Grant { via: [\"sql.$driver\", \"$impl_name\"], caps: $caps }"
+        deps = "\n        Dep { name: \"moskito.db\", caps: [.Clock] }
+        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }
+        Dep { name: \"sql.$driver\", source: .Blood, caps: $caps }"
+        errors = ", sql.Error"
+        needs_db = ", sql.Db"
+        start = if pg { r#"let .Some(url) = std.sys.Env.var("DATABASE_URL") else {
+            std.sys.Stdio.eprintln("Set DATABASE_URL to a PostgreSQL URL.")
+            return 1
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { serve(port)? }"# } else {
+            "provide { sql.sqlite.Open(\"$name.db\", .{}) } { serve(port)? }"
+        }
+        shared = "@derive(Copy)
+struct Database {}
+impl http.Status for Database { fn status(_e: Self) -> u16 { 500 } }
+
+fn migrations(_dialect: sql.Dialect) -> Vec<sql.Migration> {
+    [
+        // moskito:migrations
+    ]
+}
+
+"
+        setup = "let _ = moskito.db.migrate(migrations(sql.Db.dialect()))?
+    "
+    }
+    p.add("$name/workspace.blood", "Workspace {
+    members: [\"app\", \"moskito\"$members]
+    grants: [
+        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }
+        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }
+        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }$grant
+    ]
+}
+")
+    p.add("$name/app/package.blood", "Package {
+    name: \"app\"
+    entry: \"app.main\"
+    deps: [
+        Dep { name: \"moskito\", caps: $HTTP_CAPS }
+        Dep { name: \"http\", source: .Blood, caps: $HTTP_CAPS }$deps
+    ]
+}
+")
+    p.add("$name/$MAIN", "namespace app
+
+@derive(http.Api)
+service Root {
+    @http.get(path: \"/\")
+    fn health() -> str
+    // moskito:routes
+}
+
+layer Root.Live: Root needs {
+    // moskito:services
+} {
+    fn health() -> str { \"ok\" }
+    // moskito:handlers
+}
+
+${shared}pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict$errors } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var(\"PORT\") ?? \"8080\") ?? 0
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln(\"Set PORT to 1..65535.\")
+            return 1
+        }
+        $start
+        0
+    }
+}
+
+fn serve(port: u64) needs { std.sys.Host, std.tasks.Tasks$needs_db } fails { std.sys.IoError, http.RouteConflict$errors } {
+    ${setup}provide {
+        // moskito:layers
+        Root.Live, Root.Http.App, moskito.StrictParams(Root.Http.contract())
+    } { moskito.serve(port.to_u16(), Root.Http.contract(), .{})? }
+}
+
+test \"health\" {
+    assert Root.Http.contract().endpoints[0].path == \"/\"
+}
+")
+}

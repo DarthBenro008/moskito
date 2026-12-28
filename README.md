@@ -4,7 +4,7 @@
 
 An AI-first, batteries-included backend framework for Blood. Early development: the API will change.
 
-[Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood) · [Background jobs example](examples/jobs/main.blood)
+[CLI quickstart](cli) · [Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood) · [Background jobs example](examples/jobs/main.blood)
 
 | Package | What it adds |
 | --- | --- |
