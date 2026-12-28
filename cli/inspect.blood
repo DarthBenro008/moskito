@@ -319,10 +319,10 @@ fn cache_dir() -> str needs { std.sys.Env } fails { Refusal } {
     "$home/.cache/moskito/inspect"
 }
 
-/// Every file under `root/rel`, skipping hidden entries, databases and nested workspaces.
+/// Every file under `root/rel`, skipping hidden entries, databases, npm packages and nested workspaces.
 fn tree(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(if rel.is_empty() { root.clone() } else { "$root/$rel" })? {
-        if e.name.starts_with(".") || e.name.contains(".db") { continue }
+        if e.name.starts_with(".") || e.name.contains(".db") || e.name == "node_modules" { continue }
         let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
         if e.kind is .Dir {
             if !std.sys.Fs.exists("$root/$path/workspace.blood")? { tree(root, path, mut out)? }

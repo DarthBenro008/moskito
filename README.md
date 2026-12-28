@@ -22,7 +22,13 @@ Install [Blood](https://github.com/anomalyco/blood#get-started) and Clang, then 
 
 ```sh
 ./install.sh
+moskito new blog && cd blog
+moskito generate resource posts title:string body:text published:bool
+moskito dev                         # builds, migrates, serves, and reloads when you edit
+moskito call POST /posts --body '{"title":"Hi","body":"First","published":true}'
 ```
+
+To work on Moskito itself:
 
 ```sh
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running

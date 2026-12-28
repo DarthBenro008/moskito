@@ -21,6 +21,8 @@ fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fail
     }
     p.add("$name/package.lock", selected.concat("  ]\n}\n"))
     p.add("$name/.gitignore", ".env\n*.db*\n")
+    p.add("$name/AGENTS.md", if db == "none" { GUIDE.clone() } else { GUIDE.concat(GUIDE_DATA) })
+    p.add("$name/CLAUDE.md", "@AGENTS.md\n")
     let pg = db == "postgres"
     let members = ""
     let grant = ""
@@ -205,3 +207,36 @@ fn stored<T>(move r: Result<T, sql.Error>) -> T needs { moskito.web.Log, moskito
     fail kind
 }
 "#
+
+const GUIDE: str = r#"# Working on this project
+
+A backend in [Blood](https://github.com/anomalyco/blood) with Moskito. Your code is in `app/`. `moskito/`, `web/` and `db/` are copies of the framework: do not edit them, `moskito upgrade` replaces them.
+
+| To | Run |
+| --- | --- |
+| See every route, or one in detail with its types, errors, source and tests | `moskito routes`, `moskito explain posts.create` |
+| Check types, style and API compatibility | `moskito check` |
+| Test, all or by name | `moskito test`, `moskito test -k posts` |
+| Try a request. Starts the app if needed | `moskito call POST /posts --body '{"title":"a"}'` |
+| Serve and reload on every edit | `moskito dev` |
+| Find out why nothing works | `moskito doctor` |
+
+All but `dev` take `--json`. Start with `moskito routes` and `moskito explain` rather than reading every file. Finish with `moskito check && moskito test`.
+
+- A service lists its routes and what each can fail with. An error type becomes a status through `impl http.Status`. An undeclared failure does not compile.
+- Invalid JSON is answered with 422 and a bad path value with 400 before a handler runs.
+- Log with `moskito.web.log("info", "message", [("key", value)])`. Keep secrets in `std.Redacted<str>`.
+- Settings are fields of `Settings` in `app/main.blood`. CORS and response headers are in `web()`.
+- Keep the `// moskito:` lines. The generator inserts there.
+"#
+
+const GUIDE_DATA: str = r##"
+## Data
+
+`moskito generate resource posts title:string author:users done:bool` writes a table, CRUD routes, filters and tests. Types are `string`, `text`, `int`, `float`, `bool`, or a resource to refer to. Append `?` for a value that may be missing, `:unique` for one that may not repeat.
+
+- Put values into SQL only as `sql"... ${value}"`, which binds them. Wrap queries in `stored(try ...)?`: a duplicate or a missing reference becomes 409, and the cause of anything else is logged, not sent.
+- Several writes that belong together go in `sql.tx_write(|mut tx: sql.Tx| -> T { ... })`, with `tx.exec(sql"...")?` inside.
+- Never edit a migration that was applied. Add one with the next `version` to `migrations()`, then `moskito db plan` and `moskito db migrate`. `dev` applies safe ones itself. A destructive one needs `--approve`; ask before you do that.
+- To add a field `n` to `Posts`: add it to `Row`, `Output`, `Input` and `public()`, to every column list in the SQL, and to the fixture and assertions in the tests. Then add a migration such as `sql.Migration { version: 3, name: "add_posts_n", up: "ALTER TABLE \"posts\" ADD COLUMN \"n\" BIGINT NOT NULL DEFAULT 0;" }`.
+"##

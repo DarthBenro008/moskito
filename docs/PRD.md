@@ -70,14 +70,14 @@ Every feature must support discovery, execution and verification. A local, versi
 | --- | --- |
 | `new`, `generate resource` | Scaffold projects and resources, preview file changes and detect conflicts |
 | `inspect`, `routes`, `explain` | Return compact summaries or focused details for a route, model or service |
-| `dev`, `call` | Start a local server or exercise the real request pipeline in process |
+| `dev`, `call` | Start a local server that reloads, or send one request to the application, starting it if needed |
 | `db schema`, `db diff`, `db migrate` | Inspect the selected database, compare schema state, preview and apply reviewed migrations |
 | `check`, `test`, `doctor` | Check types and contracts, run focused tests and diagnose setup failures |
 | `openapi`, `api diff` | Export the HTTP contract and compare it with an explicit baseline |
 
 **Machine interface**
 
-- All commands support `--json`. Use a versioned envelope with stable codes, deterministic ordering and documented exit statuses. Keep human progress output off structured stdout. Long-running commands emit newline-delimited events.
+- All commands support `--json`. Use a versioned envelope with stable codes, deterministic ordering and documented exit statuses. Keep human progress output off structured stdout. `dev` prints text.
 - Allow filtering by resource and field. Default summaries omit full schemas, traces and source contents. Provide stable identifiers for follow-up queries.
 - Distinguish declared, inferred, observed and unknown effects. A raw SQL query or external service can make analysis incomplete. Missing evidence must never imply that an operation is safe.
 - Keep inspection local by default. Inspection must work without starting application listeners or executing handlers. Live database inspection must be explicit and read-only.

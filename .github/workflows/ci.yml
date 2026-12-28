@@ -23,6 +23,7 @@ jobs:
           - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/smoke.sh
           - cli/smoke.sh none
           - cli/inspect_smoke.sh
+          - cli/commands_smoke.sh
           - MOSKITO_BIN=/tmp/bin ./install.sh && /tmp/bin/moskito new demo --db none
     services:
       postgres:

@@ -1,0 +1,448 @@
+/// The commands of a working day: run, check, call and repair the application around the current
+/// directory. None of them prints the value of a setting.
+namespace moskito.cli
+
+/// An application, and the files outside the project where its development build and the address
+/// of its running server are kept.
+struct App { root: str, binary: str, state: str }
+
+/// What `moskito dev` leaves for `moskito call`.
+@derive(std.Json, Copy)
+struct Running { pid: u64, port: u16 }
+
+/// One line of `check` or `doctor`. `message` says what to do when `ok` is false.
+@derive(std.Json)
+struct Item { name: str, ok: bool, message: str }
+
+const MS: u64 = 1000000
+
+fn app_here() -> App needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
+    let root = workspace(std.sys.Fs.resolve(".")?)?
+    if !std.sys.Fs.exists("$root/$MAIN")? { fail Refusal { message: "No $MAIN in $root. Run this in a project made by moskito new." } }
+    let base = cache_dir()?
+    std.sys.Fs.make_dir_all(base)?
+    let id = std.hash.fnv1a(root)
+    App { root, binary: "$base/$id.app", state: "$base/$id.dev" }
+}
+
+fn uses(root: str, package: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/app/package.blood") ?? "").contains("\"$package\"") }
+
+// Processes. Each runs in its own group, so that ending it also ends what it started.
+
+fn start(root: str, program: str, args: Vec<str>, port: Option<u16>, out: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = root.clone()
+    if port is .Some(p) {
+        let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "PORT"]
+        env.push("PORT=$p")
+        cmd.env = .Some(env)
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out.clone(), own_group: true, reset_sigpipe: true })?
+}
+
+/// Lets a server finish its open requests, which `moskito.serve` limits to 5 seconds, then ends it.
+fn stop(move children: Vec<std.sys.IoChild>) needs { std.sys.Host } {
+    Vec.drain_with(move children) { move c =>
+        std.sys.Process.kill(c.pid().to_u64(), 15) ?? ()
+        let _ = c.wait_within(6000 * MS) ?? .None
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+/// How the server ended, if it did. There is at most one.
+fn ended(mut server: Vec<std.sys.IoChild>) -> Option<std.sys.Exit> fails { std.sys.IoError } {
+    for c in mut server { return c.try_wait()? }
+    .None
+}
+
+/// Holds back the signals that would end this command before it has ended its children.
+fn watcher() -> std.sys.SignalWatcher needs { std.sys.Host } fails { std.sys.IoError } { std.sys.Signals.open([.Int, .Term, .Hup])? }
+
+fn stopped() -> Failure { Failure { code: "stopped", message: "Stopped." } }
+
+/// Runs a program to its end, showing its output when `live` and returning it otherwise.
+fn step(root: str, program: str, args: Vec<str>, live: bool = false) -> std.sys.Output needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let signals = watcher()?
+    defer signals.close() ?? ()
+    let child = start(root, program, args, .None, if live { .Inherit } else { .Capture })?
+    while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+        if (child.wait_within(50 * MS) ?? .Some(.Unknown)) is .Some(_) { return std.sys.IoChild.close(move child)? }
+    }
+    let children = Vec.new_linear<std.sys.IoChild>()
+    children.push_linear(move child)
+    stop(move children)
+    fail stopped()
+}
+
+fn passed(out: std.sys.Output) -> bool { out.status == (std.sys.Exit.Code { code: 0 }) }
+
+/// Builds of one application take turns: Blood cancels one of two that overlap.
+fn build(app: App) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let lock = hold(app.binary)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    let out = step(app.root, "blood", ["build", "app.main", "--dev", "-o", app.binary.clone()])?
+    if !passed(out) { fail Failure { code: "compile", message: "The project does not compile.\n".concat(said(out)) } }
+}
+
+// Ports.
+
+/// The port an application listens on: `PORT`, then `.env`, then the default in its `Settings`.
+fn port_in(env: Option<str>, dotenv: str, source: str) -> u16 fails { Refusal } {
+    let value = "8080"
+    for line in source.lines() { if line.contains("env: \"PORT\")") { value = (line.split("=").get_cloned(1) ?? "").split(",")[0].trim().clone() } }
+    for line in dotenv.lines() {
+        let l = line.replace("export ", "").replace(" ", "")
+        if l.starts_with("PORT=") { value = l.split("#")[0].split("=")[1].replace("\"", "").replace("'", "") }
+    }
+    let port = std.num.parse_u64(env ?? value) ?? 0
+    if port == 0 || port > 65535 { fail Refusal { message: "PORT is not a port. Set it to a number from 1 to 65535 in the environment or .env." } }
+    port.to_u16()
+}
+
+fn port_of(root: str) -> u16 needs { std.sys.Fs, std.sys.Env } fails { Refusal } {
+    port_in(std.sys.Env.var("PORT"), std.sys.Fs.read_text("$root/.env") ?? "", std.sys.Fs.read_text("$root/$MAIN") ?? "")?
+}
+
+/// `port` when nothing listens there, or any free port for 0.
+fn free(port: u16) -> u16 needs { std.sys.Net } fails { Refusal } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Refusal { message: "Port $port is in use or reserved. Stop the program that uses it, or set PORT in .env." },
+    }
+}
+
+/// The server of a live `moskito dev`. A file left by one that was killed counts as none, also
+/// when another process has its id by now.
+fn running(app: App) -> Option<Running> needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let r = std.json.decode<Running>(std.sys.Fs.read_text(app.state) ?? "") ?? return .None
+    if (try std.sys.Process.kill(r.pid, 0)).is_ok() && (try free(r.port)).is_err() { .Some(r) } else { .None }
+}
+
+// `moskito dev`.
+
+fn run_dev() needs { std.sys.Host } fails { Refusal, std.sys.IoError } {
+    let app = app_here()?
+    if running(app) is .Some(r) { fail Refusal { message: "moskito dev already runs here on port ${r.port} (process ${r.pid}). Stop it first." } }
+    let signals = watcher()?
+    defer signals.close() ?? ()
+    let server = Vec.new_linear<std.sys.IoChild>()
+    let result = try watch(app, signals, mut server)
+    std.sys.Fs.remove(app.state) ?? ()
+    stop(move server)
+    result?
+}
+
+/// Reloads on every change until a signal arrives.
+fn watch(app: App, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoChild>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let seen = 0u64
+    while true {
+        let now = stamp(app.root) ?? seen
+        let problem = ""
+        if now != seen {
+            seen = now
+            problem = try { reload(app, signals, mut server)?; "" } catch {
+                // An app that stopped is reported below, and has said why itself.
+                Failure { code, message } => { if code == "stopped" { return }; if code == "not_started" { "" } else { message } },
+                Refusal { message } => message,
+                std.sys.IoError { path, kind } => "$path ($kind). Check that blood is on PATH.",
+            }
+            // Another blood command cancelled this build, so nothing is known about the change.
+            if problem.contains("superseded by a newer owner") { seen = 0 }
+        }
+        if ended(mut server)? is .Some(e) {
+            std.sys.Fs.remove(app.state) ?? ()
+            stop(std.mem.replace(mut server, Vec.new_linear<std.sys.IoChild>()))
+            problem = "$problem\nThe server stopped: $e.".trim().clone()
+        }
+        if !problem.is_empty() { std.sys.Stdio.eprintln("$problem\nmoskito: waiting for a change${if server.len() > 0 { ". The last good version still runs" } else { "" }}") }
+        if std.sys.Signals.wait(signals, .Some(300 * MS))? is .Some(_) { return }
+    }
+}
+
+/// Replaces the server, once the new version is built and its migrations are applied.
+fn reload(app: App, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoChild>) needs { std.sys.Host } fails { Failure, Refusal, std.sys.IoError } {
+    let from = std.sys.Clock.now()
+    let port = port_of(app.root)?
+    build(app)?
+    if uses(app.root, "moskito.db") {
+        let out = step(app.root, app.binary, ["db", "migrate"])?
+        if !passed(out) { fail Failure { code: "migrate", message: said(out).concat("\nmoskito: run these as `moskito db ...`, then save a file to go on") } }
+        if !out.stdout.starts_with("Nothing") { std.sys.Stdio.eprintln("moskito: migrations: ".concat(said(out))) }
+    }
+    std.sys.Fs.remove(app.state) ?? ()
+    stop(std.mem.replace(mut server, Vec.new_linear<std.sys.IoChild>()))
+    let _ = free(port)?
+    server.push_linear(start(app.root, app.binary, [], .Some(port), .Inherit)?)
+    std.sys.Net.close_quiet(dial(port, signals, mut server)?)
+    std.sys.Fs.write_atomic(app.state, std.json.encode(Running { pid: std.sys.Process.pid().to_u64(), port }))?
+    std.sys.Stdio.eprintln("moskito: http://127.0.0.1:$port ready in ${(std.sys.Clock.now() - from) / MS} ms")
+}
+
+/// Changes when a source file, `.env` or `package.lock` does.
+fn stamp(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = Vec.new<str>()
+    tree(root, "", mut files)?
+    if std.sys.Fs.exists("$root/.env")? { files.push(".env") }
+    let hash = std.hash.Fnv64.new()
+    for f in files {
+        if !f.ends_with(".blood") && f != ".env" && f != "package.lock" { continue }
+        let s = std.sys.Fs.stat("$root/$f")?
+        std.hash.Fnv64.update(mut hash, "$f ${s.modified.ns} ${s.len}\n")
+    }
+    std.hash.Fnv64.finish(hash)
+}
+
+/// Connects to `port` as soon as something answers there, or fails when `server` ends first.
+fn dial(port: u16, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoChild>) -> std.os.Fd needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    for _ in 0..2000 {
+        let fd = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        if move fd is .Ok(open) { return open }
+        if ended(mut server)? is .Some(e) { fail Failure { code: "not_started", message: "The app stopped before it listened: $e." } }
+        if std.sys.Signals.wait(signals, .Some(5 * MS))? is .Some(_) { fail stopped() }
+    }
+    fail Failure { code: "no_answer", message: "Nothing listens on port $port after 10 s. Check that the app uses PORT." }
+}
+
+// `moskito call`.
+
+struct Request { method: str = "", path: str = "", headers: Vec<str> = [], body: str = "" }
+
+const CALL: str = "Use moskito call <METHOD> </path> [--body JSON] [--header 'Name: value']... Write a space in the path as %20."
+
+fn request(args: Vec<str>) -> Request fails { Usage } {
+    if args.len() < 3 || args.len() % 2 == 0 || !args[2].starts_with("/") { fail Usage { message: CALL } }
+    let r = Request { method: std.text.ascii_upper_str(args[1]), path: args[2].clone() }
+    for i in 0..(args.len() - 3) / 2 {
+        let value = args[4 + 2 * i].clone()
+        match args[3 + 2 * i] {
+            "--body" => { r.body = value },
+            "--header" if value.contains(":") => r.headers.push(value),
+            // The value may be a token, so it is not repeated.
+            _ => fail Usage { message: CALL },
+        }
+    }
+    if !r.body.is_empty() && !r.headers.any({ h => std.text.ascii_lower_str(h).starts_with("content-type:") }) { r.headers.push("Content-Type: application/json") }
+    // None of these can end its line early and smuggle in another.
+    let line = "${r.method}${r.path}${std.text.join(r.headers, "")}"
+    if line.contains("\n") || line.contains("\r") || "${r.method}${r.path}".contains(" ") || r.method.is_empty() { fail Usage { message: CALL } }
+    r
+}
+
+/// HTTP/1.0, so that the answer ends with the connection and is never chunked.
+fn Request.wire(r: Request, port: u16) -> str {
+    let s = "${r.method} ${r.path} HTTP/1.0\r\nHost: 127.0.0.1:$port\r\nContent-Length: ${r.body.len()}\r\n"
+    for h in r.headers { s.push("$h\r\n") }
+    s.concat("\r\n").concat(r.body)
+}
+
+struct Response { status: u16 = 0, reason: str = "", headers: Map<str, str> = Map.new<str, str>(), body: str = "", ms: u64 = 0 }
+
+fn response(raw: str, ms: u64) -> Response fails { Failure } {
+    let end = raw.find("\r\n\r\n") ?? raw.len()
+    let lines = raw[0..end].clone().split("\r\n")
+    let words = lines[0].split(" ")
+    let status = std.num.parse_u64(words.get_cloned(1) ?? "") ?? 0
+    if !raw.starts_with("HTTP/1.") || end == raw.len() || status > 999 { fail Failure { code: "no_answer", message: "The app closed the connection without a complete answer. See its log." } }
+    let headers = Map.new<str, str>()
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? continue
+        let name = std.text.ascii_lower_str(lines[i][0..at].clone())
+        let value = lines[i][at + 1..].trim().clone()
+        if headers.lookup(name) is .Some(first) { value = "$first, $value" }
+        headers.insert(name, value)
+    }
+    Response { status: status.to_u16(), reason: std.text.join(words.slice(1, words.len()), " "), headers, body: raw[end + 4..].clone(), ms }
+}
+
+/// `body` is JSON when the app says so and it is, and text otherwise.
+fn Response.json(r: Response) -> str {
+    let json = (r.headers.lookup("content-type") ?? "").contains("json") && (try std.json.Value.parse(r.body)).is_ok()
+    "{\"status\":${r.status},\"headers\":${std.json.encode(r.headers)},\"body\":${if json { r.body.clone() } else { std.json.encode(r.body) }},\"duration_ms\":${r.ms}}"
+}
+
+fn run_call(args: Vec<str>) -> Reply needs { std.sys.Host } fails { Usage, Refusal, Failure, std.sys.IoError } {
+    let r = request(args)?
+    let got = send(app_here()?, r)?
+    let ok = got.status < 400
+    Reply { ok, code: if ok { "ok" } else { "http_error" }, message: if ok { "" } else { "The app answered ${got.reason}." }, text: "${got.reason}\n${got.body.trim()}\n", data: got.json() }
+}
+
+/// Sends `r` to the running server, or to one started for this request only.
+fn send(app: App, r: Request) -> Response needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let dev = running(app)
+    if dev is .None { build(app)? }
+    let signals = watcher()?
+    defer signals.close() ?? ()
+    let log = "${app.binary}.${std.sys.Process.pid()}.log"
+    defer std.sys.Fs.remove(log) ?? ()
+    let server = Vec.new_linear<std.sys.IoChild>()
+    let got = Response {}
+    let failed = try {
+        let port = if dev is .Some(d) { d.port } else { free(0)? }
+        if dev is .None { server.push_linear(start(app.root, app.binary, [], .Some(port), .File { path: log.clone() })?) }
+        got = exchange(port, r, signals, mut server)?
+        Failure { code: "", message: "" }
+    } catch {
+        Failure { code, message } => Failure { code, message },
+        Refusal { message } => Failure { code: "refused", message },
+        std.sys.IoError { kind, .. } => Failure { code: "no_answer", message: "The connection to the app failed: $kind." },
+    }
+    stop(move server)
+    // Its log holds the cause of a failure.
+    let said = (std.sys.Fs.read_text(log) ?? "").trim().clone()
+    if !failed.code.is_empty() { fail Failure { code: failed.code, message: "${failed.message}\n$said".trim().clone() } }
+    if !said.is_empty() { std.sys.Stdio.eprintln(said) }
+    got
+}
+
+/// Sends `r` and reads until the server closes. Without a method it only connects.
+fn exchange(port: u16, r: Request, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoChild>) -> Response needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let fd = dial(port, signals, mut server)?
+    defer std.sys.Net.close_quiet(move fd)
+    if r.method.is_empty() { return Response {} }
+    let from = std.sys.Clock.now()
+    std.sys.Net.send(fd, r.wire(port))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    while true {
+        match try std.sys.Net.recv_upto(fd, mut got, 65536) {
+            .Ok(n) => if n == 0 { break },
+            .Err(e) if e.kind is .WouldBlock => {
+                if std.sys.Signals.wait(signals, .Some(MS))? is .Some(_) { fail stopped() }
+                if std.sys.Clock.now() - from > 60000 * MS { fail Failure { code: "timeout", message: "No complete answer within 60 s." } }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    response(std.sys.decode_utf8_lossy(got.into_vec()), (std.sys.Clock.now() - from) / MS)?
+}
+
+// `moskito db`, `test`, `check` and `doctor`.
+
+/// The exit status of a program that has answered for itself.
+fn relayed(out: std.sys.Output, message: str = "") -> Reply {
+    let code = if out.status is .Code { code } { code } else { 1u8 }
+    Reply { ok: code == 0, exit: .Some(code), text: out.stdout.clone(), message: message.clone() }
+}
+
+fn run_db(args: Vec<str>, json: bool) -> Reply needs { std.sys.Host } fails { Refusal, Failure, std.sys.IoError } {
+    let app = app_here()?
+    if !uses(app.root, "moskito.db") { fail Refusal { message: "This app has no database. Create one with moskito new <name> --db sqlite or postgres." } }
+    let all: Vec<str> = ["run", "app.main", "--", "db"]
+    for a in args.slice(1, args.len()) { all.push(a.clone()) }
+    if json { all.push("--json") }
+    let lock = hold(app.binary)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    let out = step(app.root, "blood", all, !json)?
+    // Without its JSON the app never got as far as the database.
+    if json && !out.stdout.starts_with("{") { fail Failure { code: "not_started", message: said(out) } }
+    relayed(out)
+}
+
+fn run_test(args: Vec<str>, json: bool) -> Reply needs { std.sys.Host } fails { Refusal, Failure, std.sys.IoError } {
+    let root = workspace(std.sys.Fs.resolve(".")?)?
+    let all = args.clone()
+    let note = ""
+    if uses(root, "sql.pg") && (std.sys.Env.var("TEST_DATABASE_URL") ?? "").is_empty() {
+        all.push("--skip-tag")
+        all.push("postgres")
+        note = "Skipped the PostgreSQL tests. Set TEST_DATABASE_URL to a disposable database whose name ends in _test to run them."
+    }
+    if json { all.push("--json") }
+    let out = step(root, "blood", all, !json)?
+    if !json { return relayed(out, note) }
+    let report = out.stdout.starts_with("{")
+    let ok = passed(out)
+    Reply {
+        ok, code: if ok { "ok" } else { "failed" }, data: if report { out.stdout.trim().clone() } else { "null" },
+        message: "${if ok { "Tests passed." } else { "Tests failed." }} $note\n${if report { out.stderr.clone() } else { said(out) }}".trim().clone(),
+    }
+}
+
+/// Adds a line that is fine when there is no `problem`.
+fn note(mut items: Vec<Item>, name: str, problem: str, fine: str) {
+    let ok = problem.is_empty()
+    items.push(Item { name: name.clone(), ok, message: if ok { fine.split("\n")[0].clone() } else { problem.clone() } })
+}
+
+fn report(items: Vec<Item>) -> Reply {
+    let bad = std.text.join([i.name.clone() for i in items if !i.ok], ", ")
+    let ok = bad.is_empty()
+    let text = std.text.join(["${if i.ok { "ok  " } else { "FAIL" }}  ${i.name}: ${i.message}\n" for i in items], "")
+    Reply { ok, code: if ok { "ok" } else { "failed" }, text, data: std.json.encode(items), message: if ok { "" } else { "Failed: $bad." } }
+}
+
+fn run_check() -> Reply needs { std.sys.Host } fails { Refusal, Failure, std.sys.IoError } {
+    let root = workspace(std.sys.Fs.resolve(".")?)?
+    let items = Vec.new<Item>()
+    for name in ["check", "lint"] {
+        let (ok, message) = says(root, "blood", [name.clone()])?
+        items.push(Item { name: "blood $name", ok, message })
+    }
+    let saved = "$root/openapi.json"
+    if std.sys.Fs.exists(saved)? {
+        let (ok, message) = says(root, std.sys.Process.self_path()?, ["api", "diff", saved.clone()])?
+        items.push(Item { name: "api diff", ok, message: "$message${if ok { "" } else { "\nIf this is intended, run moskito openapi > openapi.json." }}" })
+    }
+    report(items)
+}
+
+/// Whether a program succeeds, and what it says.
+fn says(root: str, program: str, args: Vec<str>) -> (bool, str) needs { std.sys.Host } fails { Failure } {
+    try { let out = step(root, program, args)?; (passed(out), said(out)) } catch {
+        std.sys.IoError { kind, .. } => (false, "$program: $kind"),
+        e => fail e,
+    }
+}
+
+/// The version that `package.lock` takes Blood's own packages from.
+fn pinned(lock: str) -> str { (lock.split("\"refs/tags/v").get_cloned(1) ?? "").split("\"")[0].clone() }
+
+fn run_doctor() -> Reply needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let items = Vec.new<Item>()
+    let missing = ""
+    let app = try { app_here()? } catch { Refusal { message } => { missing = message; App { root: ".", binary: "", state: "" } }, e => fail e }
+    let (has_blood, version) = says(app.root, "blood", ["--version"])?
+    let found = version.split(" ").get_cloned(1) ?? ""
+    let want = pinned(std.sys.Fs.read_text("${app.root}/package.lock") ?? "")
+    note(mut items, "blood", if !has_blood { "Install it from https://github.com/anomalyco/blood#get-started and add it to PATH." } else if want.is_empty() || found == want { "" }
+        else { "package.lock needs $want, but $found is active. Run blood toolchain install $want, then blood toolchain use $want." }, version)
+    let (has_clang, clang) = says(app.root, "clang", ["--version"])?
+    note(mut items, "clang", if has_clang { "" } else { "Install clang with the system's package manager and add it to PATH." }, clang)
+    note(mut items, "project", missing, app.root)
+    if !missing.is_empty() { return report(items) }
+    let (fetched, fetch) = says(app.root, "blood", ["pkg", "fetch", "--offline"])?
+    note(mut items, "dependencies", if fetched { "" } else { "Run blood pkg fetch.\n$fetch" }, fetch)
+    // The app can only be asked once it builds.
+    if items.all({ i => i.ok }) { trial(app, mut items)? }
+    let port = ""
+    let problem = try { port = if running(app) is .Some(r) { "${r.port} is served by moskito dev" } else { "${free(port_of(app.root)?)?} is free" }; "" } catch { Refusal { message } => message }
+    note(mut items, "port", problem, port)
+    report(items)
+}
+
+/// Runs the app to see whether it accepts its settings and reaches its database. `db plan`
+/// changes nothing; an app without a database is started and stopped.
+fn trial(app: App, mut items: Vec<Item>) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let db = uses(app.root, "moskito.db")
+    let plan: std.json.Value = .Null
+    let problem = try {
+        if db { plan = std.json.Value.parse(run_db(["db", "plan"], true)?.text)? } else { let _ = send(app, Request {})? }
+        ""
+    } catch {
+        Failure { code, message } => { if code == "stopped" { fail stopped() }; message },
+        Refusal { message } => message,
+        std.json.Bad { .. } => "The app did not answer with JSON.",
+        e => fail e,
+    }
+    note(mut items, "settings", if problem.is_empty() { "" } else { "The app does not start. Correct a setting in the environment or .env.\n$problem" }, "valid")
+    if !db || !problem.is_empty() { return }
+    let list = moskito.cli.items(at(at(plan, "data"), "pending"))
+    let pending = std.text.join([text(at(m, "name")) for m in list], ", ")
+    note(mut items, "database", if text(at(plan, "code")) != "ok" { text(at(plan, "message")) }
+        else if pending.is_empty() { "" } else { "Pending migrations: $pending. Run moskito db plan, then moskito db migrate." }, "reachable, nothing pending")
+}

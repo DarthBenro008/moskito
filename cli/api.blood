@@ -1,22 +1,24 @@
 namespace moskito.cli
 
 /// What a command that reads the project says: `text` for people, `data` as JSON for programs.
-struct Reply { ok: bool = true, code: str = "ok", message: str = "", text: str = "", data: str = "null" }
+/// `exit` is set when `text` is the output of another program, to be passed on as it is.
+struct Reply { ok: bool = true, code: str = "ok", message: str = "", text: str = "", data: str = "null", exit: Option<u8> = .None }
 
-const COMMANDS: str = "Commands: new, generate, inspect, openapi, api diff. See cli/README.md."
+const COMMANDS: str = "Commands: new, generate, upgrade, dev, call, routes, explain, db, check, test, doctor, inspect, openapi, api diff. See cli/README.md."
 
 /// Runs one command and prints its reply. Every command shares this JSON envelope and these exit
 /// codes: 0 for success, 1 for a refusal or failure, 2 for wrong usage.
-fn answer(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn answer(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let words = [a.clone() for a in args if a != "--json"]
-    let r = try { reply(words)? } catch {
+    let json = args.contains("--json")
+    let r = try { reply(words, json)? } catch {
         Usage { message } => Reply { ok: false, code: "usage", message },
         Refusal { message } => Reply { ok: false, code: "refused", message },
         Failure { code, message } => Reply { ok: false, code, message },
         std.sys.IoError { path, kind } => Reply { ok: false, code: "io", message: "$path ($kind). Check paths, permissions and that blood is on PATH." },
         std.json.Bad { at, .. } => Reply { ok: false, code: "internal", message: "Unreadable compiler output at byte $at. Check the blood version." },
     }
-    if args.contains("--json") {
+    if json && r.exit is .None {
         let code = std.json.encode(r.code)
         let message = std.json.encode(r.message)
         std.sys.Stdio.write_out("{\"schema_version\":2,\"ok\":${r.ok},\"code\":$code,\"message\":$message,\"data\":${r.data}}\n")?
@@ -24,12 +26,21 @@ fn answer(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
         std.sys.Stdio.write_out(r.text)?
         if !r.message.is_empty() { std.sys.Stdio.eprintln(r.message) }
     }
-    if r.ok { 0 } else if r.code == "usage" { 2 } else { 1 }
+    if r.exit is .Some(status) { status } else if r.ok { 0 } else if r.code == "usage" { 2 } else { 1 }
 }
 
-fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
-    match args.get_cloned(0) ?? "" {
-        "inspect" => {
+fn reply(args: Vec<str>, json: bool = false) -> Reply needs { std.sys.Host } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    let what = args.get_cloned(0) ?? ""
+    let extra = match what { "routes" | "dev" | "check" | "doctor" => args.len() != 1, "explain" => args.len() != 2, _ => false }
+    if extra { fail Usage { message: "Use moskito $what${if what == "explain" { " <route id or resource>" } else { "" }} [--json]" } }
+    match what {
+        "dev" => { run_dev()?; Reply {} },
+        "call" => run_call(args)?,
+        "db" => run_db(args, json)?,
+        "check" => run_check()?,
+        "test" => run_test(args, json)?,
+        "doctor" => run_doctor()?,
+        "inspect" | "routes" | "explain" => {
             let data = run_inspect(args)?
             Reply { text: render(data), data: std.json.encode(data) }
         },

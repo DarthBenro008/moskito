@@ -1,0 +1,95 @@
+namespace moskito.cli
+
+test "the port comes from the environment, then .env, then the default in Settings" {
+    let source = "struct Settings {\n    @config.Config(env: \"PORT\") port: u16 = 9001,\n    other: u16 = 5\n}"
+    assert port_in(.None, "", "")? == 8080
+    assert port_in(.None, "", source)? == 9001
+    assert port_in(.None, "# PORT=1\nAPP_PORT=2\nexport PORT = \"9002\" # local\n", source)? == 9002
+    assert port_in(.Some("9003"), "PORT=9002", source)? == 9003
+}
+
+test "a wrong port is refused without repeating it" {
+    for bad in ["0", "65536", "s3cret", "", "-1"] {
+        let message = try { "accepted ${port_in(.Some(bad.clone()), "", "")?}" } catch { Refusal { message } => message }
+        assert message.starts_with("PORT is not a port")
+        assert bad == "" || !message.contains("s3cret")
+    }
+}
+
+test "call builds one request from its arguments" {
+    let get = request(["call", "get", "/posts?after=1"])?
+    assert get.wire(9000) == "GET /posts?after=1 HTTP/1.0\r\nHost: 127.0.0.1:9000\r\nContent-Length: 0\r\n\r\n"
+    let post = request(["call", "POST", "/posts", "--header", "X-A: 1", "--body", "{\"é\":1}"])?
+    assert post.wire(80) == "POST /posts HTTP/1.0\r\nHost: 127.0.0.1:80\r\nContent-Length: 8\r\nX-A: 1\r\nContent-Type: application/json\r\n\r\n{\"é\":1}"
+    let text = request(["call", "POST", "/", "--body", "x", "--header", "content-type: text/plain"])?
+    assert text.headers == ["content-type: text/plain"]
+}
+
+test "call refuses what is not one request, and never repeats a header" {
+    let wrong: Vec<Vec<str>> = [
+        ["call"], ["call", "GET"], ["call", "GET", "posts"], ["call", "GET", "/", "--body"], ["call", "GET", "/", "--data", "x"],
+        ["call", "", "/"], ["call", "GET /x", "/"], ["call", "GET", "/a b"], ["call", "GET", "/\r\nX: 1"],
+        ["call", "GET", "/", "--header", "s3cret"], ["call", "GET", "/", "--header", "A: s3cret\r\nB: 2"],
+    ]
+    for args in wrong {
+        let message = try { "accepted ${request(args)?.path}" } catch { Usage { message } => message }
+        assert message == CALL
+    }
+}
+
+test "an answer keeps its status, headers and body, and JSON stays JSON" {
+    let r = response("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\n\r\n{\"id\":1}", 7)?
+    assert r.status == 201 && r.reason == "201 Created"
+    assert r.json() == "{\"status\":201,\"headers\":{\"content-type\":\"application/json\",\"set-cookie\":\"a=1, b=2\"},\"body\":{\"id\":1},\"duration_ms\":7}"
+    // A body that only claims to be JSON must not break the envelope.
+    let broken = response("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"id\":", 0)?
+    assert std.json.Value.parse(broken.json())?.get("body")?.as_str() == .Some("{\"id\":")
+    for bad in ["", "HTTP/1.1 200 OK\r\nA: 1", "SSH-2.0\r\n\r\n", "HTTP/1.1 9999 X\r\n\r\n"] { assert (try response(bad, 0)).is_err() }
+}
+
+test "a report fails when one line does, and says which" {
+    let items = Vec.new<Item>()
+    note(mut items, "one", "", "fine\nmore")
+    assert report(items).ok && items[0].message == "fine"
+    note(mut items, "two", "do this", "fine")
+    let r = report(items)
+    assert !r.ok && r.code == "failed" && r.message == "Failed: two."
+    assert r.text == "ok    one: fine\nFAIL  two: do this\n"
+}
+
+test "the wanted Blood version is read from the lock" {
+    assert pinned("LockedDep {\n ref: \"refs/tags/v0.0.25\"\n}") == "0.0.25"
+    assert pinned("Lock { deps: [] }") == ""
+}
+
+test "a change to a source file, .env or the lock is noticed, and nothing else is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/app")?
+        std.sys.write_text("/p/app/main.blood", "a")?
+        let last = stamp("/p")?
+        assert stamp("/p")? == last
+        std.sys.write_text("/p/blog.db", "x")?
+        std.sys.write_text("/p/notes.txt", "x")?
+        std.sys.Fs.make_dir_all("/p/worker/node_modules/a")?
+        std.sys.write_text("/p/worker/node_modules/a/b.blood", "x")?
+        assert stamp("/p")? == last
+        for (path, text) in [("/p/app/main.blood", "ab"), ("/p/app/new.blood", ""), ("/p/.env", "PORT=1"), ("/p/package.lock", "Lock")] {
+            std.sys.write_text(path, text)?
+            let now = stamp("/p")?
+            assert now != last
+            last = now
+        }
+        std.sys.Fs.remove("/p/app/new.blood")?
+        assert stamp("/p")? != last
+    }
+}
+
+test "commands without arguments refuse them" {
+    provide { std.sys.Host } {
+        let extra: Vec<Vec<str>> = [["routes", "x"], ["explain"], ["dev", "x"], ["check", "x"], ["doctor", "x"]]
+        for args in extra {
+            let usage = try { let _ = reply(args)?; false } catch { Usage { message } => message.starts_with("Use moskito ${args[0]}"), e => fail e }
+            assert usage
+        }
+    }
+}
