@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prints the README's table: one JSON route, each server alone on core 0, wrk on cores 1 and 2.
+# Compares servers on one JSON route: each alone on core 0, wrk on cores 1 and 2. ROUNDS=5 made the README's table.
 # Needs wrk, cargo, node and bun. Usage: bench/run.sh [build], then bench/run.sh
 set -eu
 cd "$(dirname "$0")"

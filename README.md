@@ -1,40 +1,196 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/banner.png" width="100%" alt="moskito: backends in Blood that people and coding agents can verify">
 
-# moskito
+**Moskito is a backend framework for [Blood](https://github.com/anomalyco/blood). Name a few fields and you get a typed API with a database, migrations and tests, in one native binary. Everything you can run and check, your coding agent can too.**
 
-An AI-first, batteries-included backend framework for Blood. Early development: the API will change.
+![License: MIT](https://img.shields.io/badge/license-MIT-ea580c) ![Status: alpha](https://img.shields.io/badge/status-alpha-ea580c) ![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-ea580c)
 
-[CLI quickstart](cli) · [Product requirements](docs/PRD.md) · [Feasibility findings](docs/feasibility.md) · [Posts example](examples/posts/posts.blood) · [Background jobs example](examples/jobs/main.blood)
+> [!WARNING]
+> Moskito is **alpha** and pre-production, and its API will change. Blood itself is pre-alpha, and its TLS and cryptography are unaudited. We are waiting for that TLS audit before anyone should call Moskito production-ready. Until then, run it behind a trusted TLS-terminating proxy, for experiments, not for data you cannot lose.
 
-| Package | What it adds |
-| --- | --- |
-| [`moskito`](moskito) | Requests on worker threads with clean shutdown, precise errors for bad path values, declared effects |
-| [`moskito.web`](web/web.blood) | Request IDs, one JSON log line per request, CORS, security headers, server errors that keep their cause out of the response |
-| [`moskito.db`](db/README.md) | Migrations with a preview, a risk rating and approval of destructive changes, safe when replicas start together. Isolated test databases |
-| [`moskito.work`](work/README.md) | Typed background jobs and replies between threads |
-| [`moskito.net`](net/README.md) | Experimental HTTP/1.1 server with its own io_uring engine, worker threads for blocking handlers, and streaming ([measurements](net/BENCHMARK.md)) |
-| [`moskito.nethttp`](nethttp/app.blood) | Runs typed services on `moskito.net` |
-| [`moskito.cloudflare`](cloudflare/README.md) | Runs the same application on Cloudflare Workers, with its data in a SQLite Durable Object |
+## Install
 
-Each package is separate. An application compiles only what it uses.
+Paste this into your coding agent:
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) and Clang, then build the `moskito` command from a checkout. To update it, pull and run the script again:
-
-```sh
-./install.sh
-moskito new blog && cd blog
-moskito generate resource posts title:string body:text published:bool
-moskito dev                         # builds, migrates, serves, and reloads when you edit
-moskito call POST /posts --body '{"title":"Hi","body":"First","published":true}'
+```text
+Install Moskito, a backend framework for the Blood language, and start a project with me.
+1. Check that `blood` and `clang` are installed. If not, follow https://github.com/anomalyco/blood#get-started. Ask me before installing system packages.
+2. Run: curl -fsSL https://raw.githubusercontent.com/DarthBenro008/moskito/main/install.sh | sh
+3. Run `moskito new my-app`, go into it, read AGENTS.md, then run `moskito doctor` and fix what it reports.
+4. Ask me what I want to build. Create the data with `moskito generate resource`, write the rest, and finish with `moskito check && moskito test`.
+5. Start it with `moskito dev` and show me one working request with `moskito call`.
 ```
 
-To work on Moskito itself:
+Already have a Blood app? Add Moskito with Blood's package manager:
+
+```sh
+blood pkg add https://github.com/DarthBenro008/moskito.git --branch main --path packages/moskito --caps Clock,Fs,Net,Process,Random,Scheduler
+```
+
+Blood asks you to approve what a package may access. If it prints `Grant` lines, copy them into `package.blood` (or `workspace.blood`) and run the command again. The other packages install the same way:
+
+| Package | Add to the command |
+| --- | --- |
+| Request IDs, logs, CORS, security headers | `--path packages/web --name moskito.web --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio` |
+| Migrations and test databases | `--path packages/db --name moskito.db --caps Clock,Stdio` |
+| Background jobs and messages between threads | `--path packages/work --name moskito.work --caps Process,Scheduler` |
+| The io_uring server | `--path packages/net --name moskito.net --caps Clock,Net,Process,Scheduler` |
+
+Or install the command yourself. You need [Blood](https://github.com/anomalyco/blood#get-started) and Clang first.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DarthBenro008/moskito/main/install.sh | sh
+```
+
+## A short tour
+
+Make a project and add a resource. That writes the table, the migration, five routes and a test.
+
+```console
+$ moskito new blog && cd blog
+$ moskito generate resource posts title:string body:text published:bool
+create app/posts.blood
+create app/posts_tests.blood
+app/main.blood before // moskito:routes
+@http.mount(path: "/posts")
+…
+```
+
+Start it. `dev` builds, migrates, serves, and reloads when you edit. The first build takes a while.
+
+```console
+$ moskito dev
+moskito: migrations: Applied 1.
+moskito: http://127.0.0.1:8080 ready in …
+```
+
+In another terminal, call it:
+
+```console
+$ moskito call POST /posts --body '{"title":"Hi","body":"First","published":true}'
+201 Created
+{"id":1,"title":"Hi","body":"First","published":true}
+
+$ moskito call GET /posts/abc
+400 Bad Request
+{"title":"Bad Request","status":400,"detail":"path parameter `id` must be i64","code":"invalid_path_parameter","field":"id","expected":"i64"}
+The app answered 400 Bad Request.
+```
+
+## Benchmarks
+
+One typed JSON route, `GET /posts/{id}`, each server alone on one CPU core. Higher is better, except in the last column.
+
+| | Requests/s, 64 connections | Requests/s, 1000 connections | CPU per request |
+| --- | ---: | ---: | ---: |
+| **Moskito, io_uring engine** (experimental) | **199,000** | **196,000** | **4.6 µs** |
+| Rust axum 0.8 | 171,000 | 100,000 | 5.8 µs |
+| Bun 1.4 | 149,000 | 91,000 | 6.8 µs |
+| **Moskito, default server** | **98,000** | **74,000** | **10.2 µs** |
+| Fastify 5 (Node 26) | 78,000 | 49,000 | 12.8 µs |
+| Express 5 (Node 26) | 38,000 | 29,000 | 26.7 µs |
+
+Median of five rounds on a shared 4-core virtual machine (AMD EPYC 9355P, Linux 6.12, December 2026), over loopback. Single rounds varied by a third and sometimes more, so read this as a ranking, not as exact speeds. Logging and databases are off everywhere; in a real app your queries will cost more than any of these servers. The default server hands each request to a worker thread, so a slow query never holds up other clients. The io_uring engine is opt-in and runs quick handlers without that step.
+
+Run it yourself with [`bench/run.sh`](bench/run.sh). More detail, and where the engine does not win, is in its [measurements](packages/net/BENCHMARK.md).
+
+## What a route looks like
+
+A service lists its routes, what each one touches and how each one can fail. A layer implements it. This is generated code, cut down to two routes; the types and helpers around it are left out.
+
+```blood
+@derive(http.Api)
+service Posts {
+    @moskito.effects(reads: "posts")
+    @http.get(path: "/{id}")
+    fn get(id: i64) -> Posts.Output fails { std.NotFound, Database }
+
+    @moskito.effects(writes: "posts")
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: Posts.Input) -> Posts.Output fails { Database }
+}
+
+layer Posts.Sql: Posts needs { sql.Db, moskito.web.Log, moskito.web.RequestId, std.sys.Clock } {
+    fn get(id: i64) -> Posts.Output fails { std.NotFound, Database } {
+        let found = stored(try sql"SELECT id, title, body, published FROM posts WHERE id = $id".query_opt<Posts.Row>())?
+        let .Some(row) = found else { fail std.NotFound {} }
+        row.public()
+    }
+
+    fn create(input: Posts.Input) -> Posts.Output fails { Database } {
+        stored(try Posts.insert(input))?.public()
+    }
+}
+
+/// An error type becomes a status. An undeclared failure does not compile.
+impl http.Status for Database {
+    fn status(e: Self) -> u16 { match e { .Conflict => 409, .Unavailable => 503, .Failed => 500 } }
+}
+```
+
+`$id` is a bound parameter, not string pasting. Invalid JSON gets a 422 and a bad path value a 400 before your code runs.
+
+## What you get
+
+**Your API**
+- Typed routes whose declared errors turn into HTTP statuses.
+- Generated CRUD with relations between resources, list filters and tests.
+- OpenAPI export, and `api diff` to catch changes that would break a client.
+
+**Your data**
+- SQLite by default, or PostgreSQL.
+- Migrations you can preview, with a risk rating, and approval required for destructive ones.
+- A server never changes the schema on its own; it refuses to start while migrations are pending.
+
+**Running it**
+- Request IDs, JSON logs, CORS settings and security headers by default.
+- Requests run on several threads, with a clean shutdown.
+- [`moskito.work`](packages/work/README.md) for typed background jobs and messages between threads.
+- [`moskito.net`](packages/net/README.md), an experimental, opt-in HTTP engine on io_uring.
+- [One command](packages/cloudflare/README.md) to serve the same app from Cloudflare Workers.
+
+Each part is a separate package. Your program compiles only what it uses.
+
+## Built for coding agents
+
+An agent dropped into a Moskito project should not have to read every file to find its way. Every project has an `AGENTS.md`, `routes` lists the API, and `explain` points from a route to its types, errors, source and tests:
+
+```console
+$ moskito explain posts.create
+posts.create  POST /posts  201
+  input   app.Posts.Input
+  output  app.Posts.Output
+  errors  app.Database.Conflict(409), app.Database.Unavailable(503), app.Database.Failed(500)
+  effects writes posts (declared)
+  source  app/posts.blood:30
+  handler app.Posts.Sql app/posts.blood:60
+  test    app.posts CRUD app/posts_tests.blood:8
+…
+```
+
+Every command takes `--json`, with stable codes and exit statuses. The one exception is `dev`, which prints text. `moskito doctor` checks the toolchain, project, settings, database and port, and suggests a fix for what is wrong. No model, key or hosted service is involved: "AI-first" means easy to discover, run and verify.
+
+## Limits and what's next
+
+- **Works today:** the workflow above, on SQLite and PostgreSQL. Only Linux has been run for `moskito.net`.
+- **No releases yet:** `moskito new` copies the framework into `vendor/` in your project, and `moskito upgrade` replaces that copy.
+- **`moskito.net`** has no TLS, and typed apps on it cannot stream.
+- **Background jobs** live in memory. They are lost if the process dies.
+- **Cloudflare Workers:** no PostgreSQL, threads or background work. Migrations run by themselves there, destructive ones included, so review them before you deploy.
+- **Next:** authentication and sessions, rate limiting, caching, durable queues and scheduled tasks. See the [product requirements](docs/PRD.md).
+
+## Working on Moskito
+
+<details>
+<summary>Build from a checkout and run the tests</summary>
+
+`./install.sh` builds the `moskito` command from your checkout. Pull and run it again to update.
 
 ```sh
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
-(cd examples/posts && moskito inspect)  # routes, types, errors and effects
+(cd examples/posts && moskito inspect)
 examples/posts/smoke.sh             # live create, restart and read back
-python3 net/live.py                 # live server suite: limits, slow clients, refused requests
+python3 packages/net/live.py                 # live server suite: limits, slow clients, refused requests
 examples/jobs/smoke.sh              # live background jobs, overload and shutdown
 ```
 
@@ -48,6 +204,15 @@ docker exec moskito-pg createdb -U postgres moskito_db_test   # once it accepts 
 
 The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@127.0.0.1:55432/moskito_test` by default. The database name must end in `_test`, because the test drops its `posts`, `titles` and `schema_migrations` tables. The migration tests drop tables in a second database, `moskito_db_test`, or the one named by `TEST_DB_DATABASE_URL`.
 
-[MIT License](LICENSE)
+</details>
 
-Created in [T3 Code](https://t3.codes).
+## Documentation
+
+- [Command reference](cli/README.md)
+- Packages: [web](packages/web/web.blood), [db](packages/db/README.md), [work](packages/work/README.md), [net](packages/net/README.md), [cloudflare](packages/cloudflare/README.md)
+- [Examples](examples)
+- Design: [product requirements](docs/PRD.md), [feasibility findings](docs/feasibility.md)
+
+## License
+
+[MIT](LICENSE)

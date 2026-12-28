@@ -51,7 +51,7 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
     let p = Plan {}
     p.report.dry_run = args.contains("--dry-run")
     if words.len() >= 2 && words[0] == "new" {
-        validate(words[1])?
+        validate(words[1].replace("-", "_"))?
         let db = "sqlite"
         let root = std.sys.Env.var("MOSKITO_ROOT") ?? checkout.clone()
         let i = 2u64

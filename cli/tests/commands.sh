@@ -232,8 +232,8 @@ unset DATABASE_URL
 run 1 doctor; has 'FAIL  settings:'; has 'database_url: missing'
 nothing_left
 cd "$dir"
-"$cli" new plain --db none --moskito "$root" > /dev/null
-cd plain
+"$cli" new plain-app --db none --moskito "$root" > /dev/null
+cd plain-app
 run 0 doctor; has 'ok    settings'; ! grep -q database: "$dir/out" || fail 'a database without one'
 run 1 db plan; said 'no database'
 nothing_left
