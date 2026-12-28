@@ -1,0 +1,90 @@
+/// Contract-driven layers over Blood's `http` package. Everything here reads the
+/// `http.ApiContract` that `@derive(http.Api)` generates, so routes are declared once.
+namespace moskito
+
+/// A rejected request, as RFC 9457 problem details plus a stable `code` and the failing `field`.
+@derive(std.Json)
+pub struct FieldProblem {
+    @std.Json(flatten: true) pub problem: http.ProblemDetails,
+    pub code: str,
+    pub field: str,
+    pub expected: str,
+}
+
+/// Answers 400 when a matched route's path parameter does not parse. Blood answers 404 there,
+/// which reads as "no such resource". Provide it outside the app it describes:
+/// `provide { Posts.Http.App, moskito.StrictParams(Posts.Http.contract()) }`.
+pub layer StrictParams(contract: http.ApiContract): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = http.App.handle(mut req)
+        if answer.status == 404 && bad_param(contract, req) is .Some(p) {
+            let problem = http.ProblemDetails.from_status(400)
+            problem.detail = "path parameter `${p.wire_name}` must be ${p.type_name}"
+            return http.Response.problem_json(400, FieldProblem {
+                problem,
+                code: "invalid_path_parameter",
+                field: p.wire_name.clone(),
+                expected: p.type_name.clone(),
+            })
+        }
+        answer
+    }
+}
+
+/// Serves the provided app on `127.0.0.1:port` until SIGINT or SIGTERM, then lets open requests
+/// finish and returns, so `defer`red cleanup such as closing a database pool still runs.
+pub fn serve(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}
+
+/// The first path parameter of `req`'s matched route whose text is not a value of its type.
+/// Routes are found by pattern: with mounts, `route_id` is not an index into the contract.
+priv fn bad_param(contract: http.ApiContract, req: http.Request) -> Option<http.ParamContract> {
+    let method: http.Method = if req.head.method is .Head { .Get } else { req.head.method }
+    let names = captures(req.pattern)
+    for ep in contract.endpoints {
+        if ep.path != req.pattern || ep.method != method { continue }
+        for i in 0..names.len() {
+            for p in ep.params {
+                if p.location is .Path && p.name == names[i] && !parses(p.type_name, req.param(i) ?? "") {
+                    return .Some(p.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The `{name}` captures of `path`, in order. A mounted route's contract omits the ones in its
+/// mount path, so parameters are matched by name and never by position.
+priv fn captures(path: str) -> Vec<str> {
+    let parts = path.split("{")
+    [parts[i].split("}")[0].clone() for i in 1..parts.len()]
+}
+
+priv fn parses(type_name: str, text: str) -> bool {
+    match type_name {
+        "u8" => is_param<u8>(text),
+        "u16" => is_param<u16>(text),
+        "u32" => is_param<u32>(text),
+        "u64" => is_param<u64>(text),
+        "i8" => is_param<i8>(text),
+        "i16" => is_param<i16>(text),
+        "i32" => is_param<i32>(text),
+        "i64" => is_param<i64>(text),
+        "bool" => is_param<bool>(text),
+        _ => true,
+    }
+}
+
+priv fn is_param<T: http.ParamValue>(raw: str) -> bool {
+    let text = ""
+    let decoded = try std.url.decode_component(raw, mut text)
+    decoded.is_ok() && (try http.ParamValue.from_param<T>(text)).is_ok()
+}

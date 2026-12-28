@@ -1,0 +1,4 @@
+.blood/
+*.db
+*.db-shm
+*.db-wal

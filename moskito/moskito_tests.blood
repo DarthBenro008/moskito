@@ -1,0 +1,45 @@
+namespace moskito
+
+@derive(http.Api)
+service Items {
+    @http.get(path: "/{item}")
+    fn get(item: u8) -> str fails { std.NotFound }
+}
+
+@derive(http.Api)
+service Root {
+    @http.get(path: "/ping")
+    fn ping() -> str
+    @http.mount(path: "/orgs/{org}/items")
+    fn items(org: str, mut r: http.At<Items.Http.Routes>) -> http.Response
+    @http.get(path: "/last/{name}/{on}")
+    fn last(name: str, on: bool) -> str
+}
+
+layer Items.Empty: Items { fn get(item: u8) -> str fails { std.NotFound } { fail std.NotFound {} } }
+layer Root.Live: Root needs { Items } {
+    fn ping() -> str { "pong" }
+    fn items(org: str, mut r: http.At<Items.Http.Routes>) -> http.Response { Items.Http.handle(mut r) }
+    fn last(name: str, on: bool) -> str { name.clone() }
+}
+
+test "strict params follow mounts, escapes and every type" {
+    provide { Items.Empty, Root.Live, Root.Http.App, StrictParams(Root.Http.contract()) } {
+        assert http.call(.Get, "/ping").status == 200
+        assert http.call(.Get, "/orgs/acme/items/7").status == 404
+        assert http.call(.Get, "/orgs/acme/items/%37").status == 404
+        assert http.call(.Get, "/orgs/acme/items/300").status == 400
+        assert http.call(.Get, "/orgs/acme/items/%61").status == 400
+        assert http.call(.Head, "/orgs/acme/items/300").status == 400
+        assert http.call(.Get, "/last/x/true").status == 200
+        assert http.call(.Get, "/last/x/maybe").status == 400
+        assert http.call(.Get, "/last/x").status == 404
+    }
+}
+
+test "inspect reports captures the contract omits" {
+    let doc = std.json.decode<Inspection>(inspect(Root.Http.contract(), ""))?
+    let seen = [r.path.concat(" ").concat(std.text.join([p.name.concat(":").concat(p.type_name) for p in r.params], ",")) for r in doc.data]
+    assert seen.contains("/orgs/{org}/items/{item} item:u8,org:unknown")
+    assert seen.contains("/last/{name}/{on} name:str,on:bool")
+}
