@@ -1,6 +1,6 @@
 #!/bin/sh
-# Uses each everyday command on generated apps. Pass one part to run only that: use, check, dev or
-# drivers (which needs no PostgreSQL). Needs python3.
+# Uses each everyday command on generated apps. Pass one part to run only that: use, check, review,
+# dev or drivers (which needs no PostgreSQL). Needs python3 and git.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
@@ -66,6 +66,21 @@ assert r["headers"]["content-type"] == "application/json"'
 run 0 call GET /posts/1 --header 'X-Request-Id: 01a2bb53-d75a-7e2c-8403-5128d4d7d1e2'
 has '200 OK'; has '"title":"a b"'
 run 1 call GET /posts/9 --json; json 'assert d["code"] == "http_error" and d["data"]["status"] == 404'
+
+# Several requests, on the app's data, on an empty database and on a copy that a migration changes.
+data=$(cksum blog.db)
+run 0 call --fresh 'POST /posts {"title":"x y","published":true}' 'GET /posts/1' 'GET /posts/2' --json
+json 'assert [r["status"] for r in d["data"]] == [201, 200, 404] and d["data"][1]["body"]["title"] == "x y"'
+"$cli" generate field posts stars:int:1..5 --default 3 > /dev/null
+run 0 call --copy 'GET /posts' 'POST /posts {"title":"c","published":true,"stars":6}' 'DELETE /posts/1'
+has '200 [{"id":1,"title":"a b","published":true,"stars":3}]'; has '  422 '; has '  204'
+[ "$data" = "$(cksum blog.db)" ] || fail 'the database changed'
+run 1 call GET /posts; said 'add_posts_stars'
+[ -z "$(find "$dir/cache" -name '*.db*' -o -name '*.log')" ] || fail 'call left files'
+run 0 db migrate
+run 0 call 'PUT /posts/1 {"title":"a b","published":true,"stars":4}' 'GET /posts?after=0'; has '"stars":4}]'
+run 2 call --fresh --copy 'GET /posts'
+nothing_left
 nothing_left
 
 # Each broken part of an installation gets its own line with a fix.
@@ -87,6 +102,7 @@ run 1 doctor; has "FAIL  port: Port $PORT is in use"
 kill "$holder"; wait "$holder" || :
 (cd "$dir" && run 1 doctor && has 'FAIL  project: Run inside a Blood project')
 
+run 0 call --help; has 'moskito review <change.patch>'
 run 0 test --json; json 'assert d["data"]["passed"] == 2 and d["message"] == "Tests passed."'
 run 0 test -k health; has 'passed=1'
 run 2 test -k nosuchtest
@@ -117,6 +133,36 @@ health 7
 # Each step still runs and reports after another failed.
 run 1 check --json
 json 'assert [x["name"] for x in d["data"] if not x["ok"]] == ["blood check", "blood lint", "api diff"] and "main.blood" in d["data"][0]["message"]'
+cd "$dir"
+fi
+
+if part review; then
+"$cli" new shop --moskito "$root" > /dev/null
+cd shop
+"$cli" generate resource items name:string price:int > /dev/null
+echo "NOTE='s3cret'" > .env
+run 0 db migrate
+run 0 call POST /items --body '{"name":"a","price":1}'
+git init -q; git add -A; git -c user.name=t -c user.email=t@example.test commit -qm start
+"$cli" generate field items stock:int > /dev/null
+git diff > "$dir/add.patch"
+sed -i 's|        // moskito:migrations|        sql.Migration { version: 3, name: "drop_price", up: "ALTER TABLE \\"items\\" DROP COLUMN \\"price\\";" },\n&|' app/main.blood
+sed -i '/CREATE TABLE/!{s/, price: i64//; s/, price: r.price//; s/, \\"price\\" = ${input.price}//; s/, \\"price\\"//g; s/, ${input.price}//}' app/items.blood
+echo '# x' >> .gitignore
+git diff > "$dir/drop.patch"
+git checkout -q .
+before=$(find . -type f ! -path './.git/*' -exec cksum {} + | sort)
+run 1 review "$dir/add.patch"
+has 'BREAKING  POST /items  body.stock required field added'; has 'ok        GET /items  200 response[].stock field added'
+has 'Risk: safe'; has 'add column items.stock'; said 'Clients break. Nothing was changed.'; hidden s3cret
+rc=0; "$cli" review - --json < "$dir/drop.patch" > "$dir/out" 2> "$dir/err" || rc=$?; [ "$rc" = 1 ] || fail "review -: $rc"
+json 'assert d["code"] == "breaking" and d["data"]["database"]["data"]["risk"] == "destructive" and any("price" in c["at"] and c["breaking"] for c in d["data"]["api"])'
+[ "$before" = "$(find . -type f ! -path './.git/*' -exec cksum {} + | sort)" ] || fail 'review changed the project'
+[ -z "$(find "$dir/cache" -name '*.review' -o -name '*.db*' -o -name .env)" ] || fail 'review left files'
+sed 's/drop_price/bad/; s/DROP COLUMN \\"price\\"/ADD COLUMN/' "$dir/drop.patch" > "$dir/blocked.patch"
+run 1 review "$dir/blocked.patch"; said 'The migrations cannot be applied.'
+echo 'not a patch' > "$dir/bad.patch"; run 1 review "$dir/bad.patch"; said 'does not apply'
+run 2 review
 cd "$dir"
 fi
 

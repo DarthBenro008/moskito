@@ -52,7 +52,7 @@ else
     grep '"dry_run":true' "$dir/result"
     [ "$before" = "$(cksum app/*)" ]
     posts
-    "$cli" generate resource ratings count:int score:float
+    "$cli" generate resource ratings count:int:0..10 score:float
     unchanged
     echo '// keep this edit' >> app/posts.blood
     unchanged
@@ -103,15 +103,23 @@ expect 204 '' -X DELETE "$base/posts/$id"
 expect 404 '' "$base/posts/$id"
 expect 404 '' -X DELETE "$base/posts/$id"
 expect 404 '' -X PUT -d '{"title":"Gone","body":"Bye","author_id":'"$author"',"published":false}' "$base/posts/$id"
-expect 200 '[' "$base/ratings"
+expect 201 '' -d '{"count":10,"score":1.5}' "$base/ratings"
+expect 422 '' -d '{"count":11,"score":1.5}' "$base/ratings"
 stop
+# A field added later: rows that exist get the default, and its limits hold.
+"$cli" generate field users level:int:1..9 --default 3
+blood check
+blood test
 # A destructive change needs the approval of exactly what was shown.
-sed -i 's|        // moskito:migrations|        sql.Migration { version: 4, name: "drop_ratings", up: "DROP TABLE ratings;" },\n&|' app/main.blood
+sed -i 's|        // moskito:migrations|        sql.Migration { version: 5, name: "drop_ratings", up: "DROP TABLE ratings;" },\n&|' app/main.blood
 blood build app.main --dev -o "$dir/server"
 if "$dir/server" db migrate > "$dir/result" 2>&1; then exit 1; fi
 hash=$(sed -n 's/.*--approve \([0-9a-f]*\).*/\1/p' "$dir/result")
 if "$dir/server" db migrate --approve 0000000000000000; then exit 1; fi
 "$dir/server" db migrate --approve "$hash"
 start
+expect 200 '"level":3' "$base/users/$author"
+expect 422 '' -d '{"email":"b@x.test","level":10}' "$base/users"
+expect 201 '"level":9' -d '{"email":"b@x.test","level":9}' "$base/users"
 stop
 echo "cli smoke passed"

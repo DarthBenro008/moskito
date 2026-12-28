@@ -1,6 +1,6 @@
 namespace moskito.cli
 
-const USAGE: str = "Use moskito new <name> [--db sqlite|postgres|none] [--moskito <checkout>], moskito upgrade [--moskito <checkout>], moskito generate resource <name> <field:type>... or moskito generate cloudflare [--moskito <checkout>]. Add --dry-run to preview and --json for machines."
+const USAGE: str = "Use moskito new <name> [--db sqlite|postgres|none] [--moskito <checkout>], moskito upgrade [--moskito <checkout>], moskito generate resource <name> <field:type>..., moskito generate field <resource> <field:type> [--default <value>] or moskito generate cloudflare [--moskito <checkout>]. Add --dry-run to preview and --json for machines."
 
 @derive(std.Json)
 struct Report {
@@ -21,7 +21,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let command = args.get_cloned(0) ?? ""
-        if command != "new" && command != "generate" && command != "upgrade" { return answer(args)? }
+        if (command != "new" && command != "generate" && command != "upgrade") || helps(args) { return answer(args)? }
         let r = try { run(args, checkout())? } catch {
             Usage { message } => Report { ok: false, code: "usage", message },
             Refusal { message } => Report { ok: false, code: "refused", message },
@@ -84,6 +84,10 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
             if read(MAIN)? != p.original { fail Refusal { message: "$MAIN changed. Register the new files manually." } }
             std.sys.Fs.write_atomic(MAIN, p.updated)?
         }
+        return p.report
+    } else if (words.len() == 4 || (words.len() == 6 && words[4] == "--default")) && words[0] == "generate" && words[1] == "field" {
+        let fs = fields([words[3].clone()], resources())?
+        field(mut p, words[2], fs[0], words.get_cloned(5))?
         return p.report
     } else if words.len() > 0 && words[0] == "upgrade" {
         if words.len() != 1 && (words.len() != 3 || words[1] != "--moskito") { fail Usage { message: USAGE } }

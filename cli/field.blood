@@ -1,0 +1,182 @@
+namespace moskito.cli
+
+/// Adds the field `f` to the resource `name`: to its types, queries, rules and tests, with a
+/// migration that gives existing rows `default`. Refuses rather than leaving a part out.
+fn field(mut p: Plan, name: str, f: Field, default: Option<str>) needs { std.sys.Fs } fails { Usage, Refusal, std.sys.IoError } {
+    let source = "app/$name.blood"
+    let spec = "app/${name}_tests.blood"
+    let api = api_name(name)
+    let given = existing(f, default)?
+    if f.table != "" { fail Usage { message: "A reference needs a decision about existing rows. Add it by hand, as AGENTS.md describes." } }
+    if f.unique && (!f.optional || default.is_some()) { fail Usage { message: "Existing rows would all get the same value. Put ? after the type and leave out --default, so that they have none." } }
+    if !(try validate(name)).is_ok() || !present(source)? { fail Usage { message: "No resource '$name'. There are: ${std.text.join(resources(), ", ")}." } }
+    system_columns([f.clone()], read("app/package.blood")?)?
+    let s = read(source)?
+    let opening = "struct $api.Row {"
+    let from = (s.find(opening) ?? fail unknown(opening)) + opening.len()
+    let row = std.text.join([l.split("//")[0].clone() for l in s[from..from + closing(s[from..]).0].lines()], "\n")
+    let columns = [m.split(":")[0].trim().clone() for m in row.split(",") if m.contains(":") && m.split(":")[0].trim() != "id"]
+    if columns.contains(f.name) { fail Refusal { message: "$api already has ${f.name}." } }
+    if columns.is_empty() { fail unknown("column but id in $api.Row") }
+
+    for part in ["Row", "Output", "Input"] {
+        // Text is never copied implicitly.
+        if f.base == "str" { for d in ["sql.Row", "std.Json"] { s = s.replace("@derive(Copy, $d)\nstruct $api.$part {", "@derive($d)\nstruct $api.$part {") } }
+        s = grow(s, "struct $api.$part {", "${f.name}: ${f.ty}")?
+    }
+    s = grow(s, "    $api.Output {", "${f.name}: r.${f.name}${if f.base == "str" { ".clone()" } else { "" }}")?
+    s = queried(s, api, columns, f)?
+    if f.limited() { s = ruled(s, api, f)? }
+
+    let main_src = read(MAIN)?
+    p.updated = main_src.clone()
+    let unique = if f.unique { " CREATE UNIQUE INDEX ${quoted("${name}_${f.name}")} ON ${quoted(name)}(${quoted(f.name)});" } else { "" }
+    insert(mut p, "migrations", "sql.Migration { version: ${next_version()?}, name: \"add_${name}_${f.name}\", up: \"ALTER TABLE ${quoted(name)} ADD COLUMN ${quoted(f.name)} ${f.sql_type}$given;$unique\" },")?
+    let t = if present(spec)? { tested(read(spec)?, api, f, columns[columns.len() - 1]) } else { "" }
+    p.report.message = "Existing rows get ${if given.is_empty() { "no value" } else { given.replace(" NOT NULL", "").replace(" DEFAULT ", "") }}. Next: moskito check && moskito test, then moskito db plan. Lists do not filter by ${f.name}."
+    p.report.edits.push("edit $source")
+    if !t.is_empty() { p.report.edits.push("edit $spec") }
+    if p.report.dry_run { return }
+    std.sys.Fs.write_atomic(source, s)?
+    if !t.is_empty() { std.sys.Fs.write_atomic(spec, t)? }
+    std.sys.Fs.write_atomic(MAIN, p.updated)?
+}
+
+fn unknown(what: str) -> Refusal { Refusal { message: "The code of this resource has no $what as it was generated. Nothing was changed. Add the field by hand, as AGENTS.md describes." } }
+
+/// The part of the column's definition that decides what rows already there get.
+fn existing(f: Field, default: Option<str>) -> str fails { Usage } {
+    if f.optional && default is .None { return "" }
+    let value = default.clone() ?? match f.base { "str" => "", "bool" => "false", _ => "${f.low ?? 0}" }
+    let n = std.num.parse_i64(value) ?? 0
+    let ok = match f.base {
+        "str" => !["\"", "\\", "$", "'"].any({ c => value.contains(c) }) && !std.bytes.of_str(value).any({ b => b < 32 }),
+        "bool" => value == "true" || value == "false",
+        "f64" => { let v = std.num.parse_f64(value) ?? 0.0 / 0.0; v - v == 0.0 },
+        _ => "$n" == value,
+    }
+    let size = if f.base == "str" { value.len().to_i64() } else { n }
+    if !ok || (f.limited() && (size < (f.low ?? size) || size > (f.high ?? size))) { fail Usage { message: "'$value' does not fit ${f.name}. Pass --default <value> for the rows that exist." } }
+    "${if f.optional { "" } else { " NOT NULL" }} DEFAULT ${if f.base == "str" { "'$value'" } else { value }}"
+}
+
+/// Adds `member` at the end of the braces that `opening` starts, on one line or many.
+fn grow(s: str, opening: str, member: str) -> str fails { Refusal } {
+    let start = s.find(opening) ?? fail unknown("'${opening.trim()}'")
+    let from = start + opening.len()
+    let ends = closing(s[from..])
+    let code = s[from..from + ends.1].clone()
+    let rest = s[from + ends.1..from + ends.0].clone()
+    let comma = if code.ends_with(",") || code.is_empty() { "" } else { "," }
+    let more = if "$code$rest".contains("\n") { "${rest.trim_end()}\n    $member,\n" } else { " $member " }
+    "${s[..from]}$code$comma$more${s[from + ends.0..]}"
+}
+
+/// Where the brace that is open at the start of `s` closes, and where the code before it ends.
+/// Braces in comments and strings do not count.
+fn closing(s: str) -> (u64, u64) {
+    let depth = 1u64
+    let end = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47 && i + 1 < s.len() && s.byte(i + 1) == 47 {
+            while i < s.len() && s.byte(i) != 10 { i += 1 }
+            continue
+        }
+        if b == 34 {
+            i += 1
+            while i < s.len() && s.byte(i) != 34 { i += if s.byte(i) == 92 { 2 } else { 1 } }
+        }
+        if b == 123 { depth += 1 }
+        if b == 125 { depth -= 1; if depth == 0 { return (i, end) } }
+        i += 1
+        if b > 32 { end = i }
+    }
+    (s.len(), end)
+}
+
+/// Adds the column to every query that reads or writes whole rows. Others are left as they are.
+fn queried(s: str, api: str, columns: Vec<str>, f: Field) -> str fails { Refusal } {
+    let last = columns[columns.len() - 1].clone()
+    let names = std.text.join([quoted(c) for c in columns], ", ")
+    let values = std.text.join([bound("input.$c") for c in columns], ", ")
+    let value = bound("input.${f.name}")
+    let parts = s.split("sql\"")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        out.push("sql\"")
+        let end = parts[i].find("<$api.Row>") ?? 0
+        let q = extend(parts[i][..end].clone(), names, ", ${quoted(f.name)}", [")", " FROM", "\"."])
+        q = extend(q, values, ", $value", [")"])
+        q = extend(q, "${quoted(last)} = ${bound("input.$last")}", ", ${quoted(f.name)} = $value", [" "])
+        if end > 0 && ((!q.contains(quoted(f.name)) && !q.contains(".*")) || (q.contains("input.") && !q.contains(value))) {
+            fail unknown("query '${q.split("\n")[0]}'")
+        }
+        out.push(q)
+        out.push(parts[i][end..])
+    }
+    if !out.contains(value) { fail unknown("INSERT or UPDATE") }
+    out
+}
+
+/// Adds `more` after each `list` that one of `ends` follows.
+fn extend(s: str, list: str, more: str, ends: Vec<str>) -> str {
+    let parts = s.split(list)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        out.push(list)
+        if ends.any({ e => parts[i].starts_with(e) }) { out.push(more) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Refuses values outside the limits of `f`, next to earlier rules or as the first one.
+fn ruled(s: str, api: str, f: Field) -> str fails { Refusal } {
+    let check = "fn $api.check(input: $api.Input) fails { $api.Invalid } {"
+    if s.contains(check) && s.contains("enum $api.Invalid {") {
+        return grow(s, "enum $api.Invalid {", api_name(f.name))?.replace(check, check.concat(f.rule(api)))
+    }
+    let out = s.clone()
+    for (op, errors) in [("create(input: $api.Input)", "Database }"), ("update(id: i64, input: $api.Input)", "std.NotFound, Database }")] {
+        let head = "fn $op -> $api.Output fails { "
+        let parts = out.split(head.concat(errors))
+        if parts.len() != 3 { fail unknown("'$head$errors'") }
+        let body = parts[2].trim_start().clone()
+        let inner = if body.starts_with("{\n") { "{\n        $api.check(input)?${body[1..]}" } else { "{ $api.check(input)?;${body[1..]}" }
+        out = "${parts[0]}$head$api.Invalid, $errors${parts[1]}$head$api.Invalid, $errors $inner"
+    }
+    let at = "\n@derive(http.Api)\nservice $api {"
+    if !out.contains(at) { fail unknown("'@derive(http.Api) service $api'") }
+    out.replace(at, rules([f.clone()]).replace("SERVICE", api).concat(at))
+}
+
+/// Gives every input in the tests a value, and checks that it is stored and that limits hold.
+fn tested(s: str, api: str, f: Field, last: str) -> str {
+    let fixture = s.contains("fn $api.fixture(")
+    let fixed = f.constant()
+    let opening = "$api.Input {"
+    let parts = s.split(opening)
+    let out = parts[0].clone()
+    let first = ""
+    for i in 1..parts.len() {
+        // `-> Posts.Input {` opens the body of a function.
+        if out.trim_end().ends_with("->") { out.push(opening); out.push(parts[i]); continue }
+        let end = closing(parts[i]).1
+        let body = parts[i][..end].clone()
+        let inside = out[(out.rfind("\n}") ?? 0)..].contains("fn $api.fixture(")
+        if first == "" { first = body.clone() }
+        out.push("$opening$body${if body.ends_with(",") { "" } else { "," }} ${f.name}: ${if inside { f.sample() } else { fixed }}${parts[i][end..]}")
+    }
+    out = out.replace("updated.$last == other.$last", "updated.$last == other.$last && updated.${f.name} == other.${f.name}")
+    let mark = out.split("api.remove(")[0].clone()
+    let indent = mark[(mark.rfind("\n") ?? 0)..].clone()
+    if !out.contains("api.remove(") || indent.trim() != "" || !out.contains("let api = $api.Http.Client {") { return out }
+    let more = if fixture { "" } else if out.contains("let made = api.create(") { "assert api.get(made.id)?.${f.name} == $fixed$indent" } else { "" }
+    if f.limited() {
+        more.push(if fixture { "${refuses(f, api, indent).trim()}$indent".replace("FAIL", if out.contains("$api.fixture(mut s)?") { "?" } else { "" }) }
+            else { "assert (try api.create($opening$first${if first.ends_with(",") { "" } else { "," }} ${f.name}: ${f.wrong()} })) is .Err(http.ClientError.Response { status: 422, .. })$indent" })
+    }
+    "$mark$more${out[mark.len()..]}"
+}

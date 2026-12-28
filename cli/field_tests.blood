@@ -1,0 +1,113 @@
+namespace moskito.cli
+
+/// Generates `posts` with `columns`, then adds `added` to it.
+fn grown(columns: Vec<str>, added: str, default: str = "") -> (str, str, str) needs { std.sys.Fs, std.sys.Env } fails { Usage, Refusal, std.sys.IoError } {
+    fixture()?
+    let create: Vec<str> = ["generate", "resource", "posts"]
+    for c in columns { create.push(c.clone()) }
+    let _ = run(create)?
+    let args: Vec<str> = ["generate", "field", "posts", added.clone()]
+    if default != "" { args.push("--default"); args.push(default.clone()) }
+    let _ = run(args)?
+    (read("app/posts.blood")?, read("app/posts_tests.blood")?, read(MAIN)?)
+}
+
+test "limits are part of a field, and only where they mean something" {
+    let fs = fields(["a:int:1..5", "b:string:..80", "c:text?:3..", "d:int:-2..-1"])?
+    assert fs[0].rule("P").contains("if input.a < 1 || input.a > 5 { fail P.Invalid.A }")
+    assert fs[1].rule("P").contains("if input.b.len() > 80 {") && fs[1].wrong() == "\"x\".repeat(81)"
+    assert fs[2].rule("P").contains("if input.c is .Some(x) { if x.len() < 3 {") && fs[2].wrong() == ".Some(\"xx\")"
+    assert fs[3].sample() == "-2" && fs[3].wrong() == "0"
+    for bad in ["a:int:5..1", "a:int:..", "a:int:1...5", "a:int:x..5", "a:bool:1..5", "a:float:1..5", "a:string:-1..5", "u:users:1..5", "a:string:0..", "a:int:..9223372036854775807", "a:int:-9223372036854775808.."] {
+        assert (try fields([bad.clone()], ["users"])).is_err()
+    }
+}
+
+test "a new field reaches every part of a resource" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let (source, tests, main) = grown(["title:string", "done:bool"], "stars:int:1..5", "3")?
+        assert source.split("stars: i64 }").len() == 4 && source.contains("stars: r.stars }")
+        // Two selects, and the RETURNING of an insert and of an update.
+        assert source.split(r#"\"title\", \"done\", \"stars\""#).len() == 6
+        assert source.contains(r#"VALUES(${input.title}, ${input.done}, ${input.stars})"#) && source.contains(r#"\"done\" = ${input.done}, \"stars\" = ${input.stars} WHERE"#)
+        assert source.contains(r#"\"done\" BOOLEAN NOT NULL);"#)
+        assert source.split("fails { Posts.Invalid, ").len() == 5 && source.split("Posts.check(input)?").len() == 3
+        assert tests.contains("stars: 1 }") && tests.contains("wrong_stars.stars = 6") && tests.contains("&& updated.stars == other.stars")
+        assert main.contains(r#"version: 2, name: "add_posts_stars", up: "ALTER TABLE \"posts\" ADD COLUMN \"stars\" BIGINT NOT NULL DEFAULT 3;""#)
+
+        // A second one joins the rules of the first, and migrations go on counting.
+        let _ = run(["generate", "field", "posts", "note:text?:..9"])?
+        assert read("app/posts.blood")?.contains("enum Posts.Invalid { Stars, Note }") && read("app/posts.blood")?.split("fn Posts.check(").len() == 2
+        assert read(MAIN)?.contains(r#"version: 3, name: "add_posts_note", up: "ALTER TABLE \"posts\" ADD COLUMN \"note\" TEXT;""#)
+        let _ = run(["generate", "resource", "tags", "name:string"])?
+        assert read("app/tags.blood")?.contains("version: 4,")
+    }
+}
+
+test "a table with one column, and types over several lines, are understood" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let (source, _, _) = grown(["n:int"], "m:int")?
+        assert source.contains(r#"(\"n\", \"m\") VALUES(${input.n}, ${input.m}) RETURNING id, \"n\", \"m\""#) && source.contains(r#"\"n\" BIGINT NOT NULL);"#)
+        assert source.contains(r#"SET \"n\" = ${input.n}, \"m\" = ${input.m} WHERE id = $id"#)
+    }
+    assert grow("struct A {\n    a: i64,\n}\n", "struct A {", "b: i64")? == "struct A {\n    a: i64,\n    b: i64,\n}\n"
+    assert grow("A { a: B { c: 1 } }", "A {", "b: 2")? == "A { a: B { c: 1 }, b: 2 }"
+}
+
+test "a default must fit, and existing rows need one that is unique" {
+    assert existing(fields(["a:int:2..5"])?[0], .None)? == " NOT NULL DEFAULT 2"
+    assert existing(fields(["a:string"])?[0], .Some("new one"))? == " NOT NULL DEFAULT 'new one'"
+    assert existing(fields(["a:bool?"])?[0], .None)? == "" && existing(fields(["a:bool"])?[0], .None)? == " NOT NULL DEFAULT false"
+    for (arg, bad) in [("a:int:2..5", "1"), ("a:int", "1); DROP"), ("a:string", "it's"), ("a:string", "a$$x"), ("a:string:3..", ""), ("a:float", "nan"), ("a:float", "1e999"), ("a:string", "a\rb"), ("a:bool", "1")] {
+        assert (try existing(fields([arg.clone()])?[0], .Some(bad.clone()))).is_err()
+    }
+}
+
+test "what cannot be done completely is not done at all" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let (source, tests, main) = grown(["title:string"], "n:int")?
+        for (name, f) in [("posts", "n:int"), ("posts", "code:string:unique"), ("nope", "a:int"), ("posts", "p:posts"), ("posts", "code:string?:unique")] {
+            // The last one is fine without a default, which every row would share.
+            let args: Vec<str> = ["generate", "field", name.clone(), f.clone()]
+            if f.contains("?") { args.push("--default"); args.push("same") }
+            let r: Option<Report> = try run(args)
+            assert r.is_none()
+        }
+        let dry = run(["generate", "field", "posts", "a:int", "--dry-run"])?
+        assert dry.edits.len() == 3 && read("app/posts.blood")? == source && read("app/posts_tests.blood")? == tests && read(MAIN)? == main
+        // A query for other rows than whole posts is none of ours. One for whole posts, written in
+        // another way, would lack the field.
+        let mine = "\nfn titles() { sql\"SELECT id, \\\"title\\\" FROM \\\"posts\\\"\".query_as<Title>()? }\n"
+        std.sys.write_text("app/posts.blood", source.concat(mine))?
+        let _ = run(["generate", "field", "posts", "a:int"])?
+        assert read("app/posts.blood")?.ends_with(mine)
+        let before = read(MAIN)?
+        for (old, new) in [(r#"SELECT id, \"title\", \"n\" FROM \"posts\" WHERE"#, r#"SELECT p.id, p.\"title\", p.\"n\" FROM \"posts\" p WHERE"#), (r#"VALUES(${input.title}, "#, r#"VALUES(${ input.title }, "#)] {
+            assert source.contains(old)
+            std.sys.write_text("app/posts.blood", source.replace(old, new))?
+            let message = try { let _ = run(["generate", "field", "posts", "b:int"])?; "" } catch { Refusal { message } => message, e => fail e }
+            assert message.contains("Add the field by hand") && read(MAIN)? == before && !read("app/posts.blood")?.contains("b: i64")
+        }
+    }
+}
+
+test "text ends the copying of a type, and PostgreSQL keeps its own columns" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let (source, _, _) = grown(["n:int"], "label:string")?
+        assert !source.contains("Copy") && source.contains("label: r.label.clone()")
+        std.sys.write_text("app/package.blood", "\"sql.pg\"")?
+        let r: Option<Report> = try run(["generate", "field", "posts", "ctid:int"])
+        assert r.is_none()
+    }
+}
+
+test "comments and strings with braces or commas do not mislead" {
+    assert grow("A {\n    a: 1 // one }, {\n}", "A {", "b: 2")? == "A {\n    a: 1, // one }, {\n    b: 2,\n}"
+    assert grow("A { a: \"} \\\" }\" }", "A {", "b: 2")? == "A { a: \"} \\\" }\", b: 2 }"
+    let spec = "fn mine() -> P.Input { P.Input { title: \"a } b\" } }\nfn P.fixture(mut s: S) -> P.Input {\n    P.Input { title: \"x\" }\n}\n"
+    let code = tested(spec, "P", fields(["code:string:5.."])?[0], "title")
+    assert code.contains("{ title: \"a } b\", code: \"xxxxx\" } }") && code.contains("    P.Input { title: \"x\", code: \"xxxxx\" }\n}")
+    // Only the fixture gives a new value each time.
+    let unique = tested(spec, "P", fields(["code:string?:unique"])?[0], "title")
+    assert unique.contains("\"a } b\", code: .None }") && unique.contains("\"x\", code: .Some(s.text(\"code\")) }")
+}

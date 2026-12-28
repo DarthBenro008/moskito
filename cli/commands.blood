@@ -29,13 +29,14 @@ fn uses(root: str, package: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read
 
 // Processes. Each runs in its own group, so that ending it also ends what it started.
 
-fn start(root: str, program: str, args: Vec<str>, port: Option<u16>, out: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+/// `set` holds `NAME=value` pairs that replace those of the environment.
+fn start(root: str, program: str, args: Vec<str>, set: Vec<str>, out: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = root.clone()
-    if port is .Some(p) {
-        let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "PORT"]
-        env.push("PORT=$p")
+    if !set.is_empty() {
+        let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if !set.any({ s => s.starts_with("$k=") })]
+        for s in set { env.push(s.clone()) }
         cmd.env = .Some(env)
     }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: out.clone(), stderr: out.clone(), own_group: true, reset_sigpipe: true })?
@@ -62,10 +63,10 @@ fn watcher() -> std.sys.SignalWatcher needs { std.sys.Host } fails { std.sys.IoE
 fn stopped() -> Failure { Failure { code: "stopped", message: "Stopped." } }
 
 /// Runs a program to its end, showing its output when `live` and returning it otherwise.
-fn step(root: str, program: str, args: Vec<str>, live: bool = false) -> std.sys.Output needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+fn step(root: str, program: str, args: Vec<str>, live: bool = false, set: Vec<str> = []) -> std.sys.Output needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let signals = watcher()?
     defer signals.close() ?? ()
-    let child = start(root, program, args, .None, if live { .Inherit } else { .Capture })?
+    let child = start(root, program, args, set, if live { .Inherit } else { .Capture })?
     while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
         if (child.wait_within(50 * MS) ?? .Some(.Unknown)) is .Some(_) { return std.sys.IoChild.close(move child)? }
     }
@@ -87,15 +88,23 @@ fn build(app: App) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
 
 // Ports.
 
-/// The port an application listens on: `PORT`, then `.env`, then the default in its `Settings`.
-fn port_in(env: Option<str>, dotenv: str, source: str) -> u16 fails { Refusal } {
-    let value = "8080"
-    for line in source.lines() { if line.contains("env: \"PORT\")") { value = (line.split("=").get_cloned(1) ?? "").split(",")[0].trim().clone() } }
+/// A setting: from the environment, then `.env`, then its default in `Settings`.
+fn setting(name: str, env: Option<str>, dotenv: str, source: str, fallback: str = "") -> str {
+    let value = fallback.clone()
+    for line in source.lines() { if line.contains("env: \"$name\")") { value = (line.split("=").get_cloned(1) ?? "").split(",")[0].replace("\"", "").trim().clone() } }
     for line in dotenv.lines() {
-        let l = line.replace("export ", "").replace(" ", "")
-        if l.starts_with("PORT=") { value = l.split("#")[0].split("=")[1].replace("\"", "").replace("'", "") }
+        let at = line.find("=") ?? continue
+        if line[..at].clone().replace("export ", "").trim() != name { continue }
+        let v = line[at + 1..].trim().clone()
+        let quote = if v.starts_with("\"") { "\"" } else if v.starts_with("'") { "'" } else { " #" }
+        value = v.split(quote).get_cloned(if quote == " #" { 0 } else { 1 }) ?? ""
+        value = value.trim().clone()
     }
-    let port = std.num.parse_u64(env ?? value) ?? 0
+    env.clone() ?? value
+}
+
+fn port_in(env: Option<str>, dotenv: str, source: str) -> u16 fails { Refusal } {
+    let port = std.num.parse_u64(setting("PORT", env, dotenv, source, "8080")) ?? 0
     if port == 0 || port > 65535 { fail Refusal { message: "PORT is not a port. Set it to a number from 1 to 65535 in the environment or .env." } }
     port.to_u16()
 }
@@ -176,7 +185,7 @@ fn reload(app: App, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoCh
     std.sys.Fs.remove(app.state) ?? ()
     stop(std.mem.replace(mut server, Vec.new_linear<std.sys.IoChild>()))
     let _ = free(port)?
-    server.push_linear(start(app.root, app.binary, [], .Some(port), .Inherit)?)
+    server.push_linear(start(app.root, app.binary, [], ["PORT=$port"], .Inherit)?)
     std.sys.Net.close_quiet(dial(port, signals, mut server)?)
     std.sys.Fs.write_atomic(app.state, std.json.encode(Running { pid: std.sys.Process.pid().to_u64(), port }))?
     std.sys.Stdio.eprintln("moskito: http://127.0.0.1:$port ready in ${(std.sys.Clock.now() - from) / MS} ms")
@@ -211,7 +220,26 @@ fn dial(port: u16, signals: std.sys.SignalWatcher, mut server: Vec<std.sys.IoChi
 
 struct Request { method: str = "", path: str = "", headers: Vec<str> = [], body: str = "" }
 
-const CALL: str = "Use moskito call <METHOD> </path> [--body JSON] [--header 'Name: value']... Write a space in the path as %20."
+const CALL: str = "Use moskito call [--fresh | --copy] <METHOD> </path> [--body JSON] [--header 'Name: value']..., or several requests at once, each in quotes: moskito call --fresh 'POST /posts {\"title\":\"a\"}' 'GET /posts'. Write a space in the path as %20."
+
+/// The requests of a `call`: one spread over `args`, or several of the form `METHOD /path body`.
+fn requests(args: Vec<str>) -> Vec<Request> fails { Usage } {
+    if !(args.get_cloned(1) ?? "").contains(" ") { return [request(args)?] }
+    let count = args.slice(1, args.len()).find_index({ a => a.starts_with("--") }) ?? (args.len() - 1)
+    let lines = args.slice(1, 1 + count)
+    let rest = args.slice(1 + count, args.len())
+    let out = Vec.new<Request>()
+    for line in lines {
+        let words = line.split(" ")
+        if words.len() < 2 { fail Usage { message: CALL } }
+        let one: Vec<str> = ["call", words[0].clone(), words[1].clone()]
+        let body = std.text.join(words.slice(2, words.len()), " ")
+        if !body.trim().is_empty() { one.push("--body"); one.push(body) }
+        for a in rest { one.push(a.clone()) }
+        out.push(request(one)?)
+    }
+    out
+}
 
 fn request(args: Vec<str>) -> Request fails { Usage } {
     if args.len() < 3 || args.len() % 2 == 0 || !args[2].starts_with("/") { fail Usage { message: CALL } }
@@ -265,26 +293,71 @@ fn Response.json(r: Response) -> str {
 }
 
 fn run_call(args: Vec<str>) -> Reply needs { std.sys.Host } fails { Usage, Refusal, Failure, std.sys.IoError } {
-    let r = request(args)?
-    let got = send(app_here()?, r)?
-    let ok = got.status < 400
-    Reply { ok, code: if ok { "ok" } else { "http_error" }, message: if ok { "" } else { "The app answered ${got.reason}." }, text: "${got.reason}\n${got.body.trim()}\n", data: got.json() }
+    let words = [a.clone() for a in args if a != "--fresh" && a != "--copy"]
+    if args.len() - words.len() > 1 { fail Usage { message: CALL } }
+    let list = requests(words)?
+    let got = send(app_here()?, list, if args.contains("--fresh") { .Fresh } else if args.contains("--copy") { .Copy } else { .Real })?
+    if words[1].contains(" ") {
+        let text = ""
+        for i in 0..got.len() { text.push("${list[i].method} ${list[i].path} ${list[i].body}".trim().concat("\n  ${got[i].status} ${got[i].body.trim()}\n")) }
+        return Reply { text, data: "[${std.text.join([g.json() for g in got], ",")}]" }
+    }
+    let ok = got[0].status < 400
+    Reply { ok, code: if ok { "ok" } else { "http_error" }, message: if ok { "" } else { "The app answered ${got[0].reason}." }, text: "${got[0].reason}\n${got[0].body.trim()}\n", data: got[0].json() }
 }
 
-/// Sends `r` to the running server, or to one started for this request only.
-fn send(app: App, r: Request) -> Response needs { std.sys.Host } fails { Failure, std.sys.IoError } {
-    let dev = running(app)
+/// The database that requests work on: the app's own, a new one, or a copy with every migration applied.
+@derive(Copy)
+enum Store { Real, Fresh, Copy }
+
+const PARTS: Vec<str> = ["", "-wal", "-journal", "-shm"]
+
+/// Copies the SQLite database of `app` to `to`, or makes an empty one, and says how to use it.
+fn stand_in(app: App, to: str, with_rows: bool) -> Vec<str> needs { std.sys.Host } fails { Refusal, std.sys.IoError } {
+    let source = std.sys.Fs.read_text("${app.root}/$MAIN") ?? ""
+    if !uses(app.root, "sql.sqlite") || !source.contains("env: \"DATABASE_PATH\")") { fail Refusal { message: "This needs a SQLite app whose Settings read DATABASE_PATH." } }
+    let from = setting("DATABASE_PATH", std.sys.Env.var("DATABASE_PATH"), std.sys.Fs.read_text("${app.root}/.env") ?? "", source)
+    if !from.starts_with("/") { from = "${app.root}/$from" }
+    if with_rows && !std.sys.Fs.exists(from)? { std.sys.Stdio.eprintln("moskito: no database at $from yet, so its copy is empty") }
+    for part in PARTS {
+        std.sys.Fs.remove("$to$part") ?? ()
+        // `-shm` is an index that SQLite rebuilds.
+        if with_rows && part != "-shm" && std.sys.Fs.exists("$from$part")? { let _ = std.sys.Fs.copy_file_with(std.sys.Fs.resolve("$from$part")?, "$to$part", .{})? }
+    }
+    ["DATABASE_PATH=$to"]
+}
+
+/// Applies every migration to a stand-in, where nothing can be lost.
+fn migrate(app: App, set: Vec<str>) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let plan = step(app.root, app.binary, ["db", "plan", "--json"], false, set)?
+    let approval = text(at(at(std.json.Value.parse(plan.stdout) ?? .Null, "data"), "approval"))
+    let args: Vec<str> = ["db", "migrate"]
+    if !approval.is_empty() { args.push("--approve"); args.push(approval) }
+    let out = step(app.root, app.binary, args, false, set)?
+    if !passed(out) { fail Failure { code: "migrate", message: said(out) } }
+}
+
+/// Sends `list` in order to the running server, or to one started for them only.
+fn send(app: App, list: Vec<Request>, on: Store = .Real) -> Vec<Response> needs { std.sys.Host } fails { Refusal, Failure, std.sys.IoError } {
+    let dev: Option<Running> = if on is .Real { running(app) } else { .None }
     if dev is .None { build(app)? }
+    let log = "${app.binary}.${std.sys.Process.pid()}.log"
+    let db = "${app.binary}.${std.sys.Process.pid()}.db"
+    defer { for f in PARTS { std.sys.Fs.remove("$db$f") ?? () }; std.sys.Fs.remove("$db.scratch") ?? (); std.sys.Fs.remove(log) ?? () }
+    let set = Vec.new<str>()
+    if !(on is .Real) {
+        set = stand_in(app, db, on is .Copy)?
+        migrate(app, set)?
+    }
     let signals = watcher()?
     defer signals.close() ?? ()
-    let log = "${app.binary}.${std.sys.Process.pid()}.log"
-    defer std.sys.Fs.remove(log) ?? ()
     let server = Vec.new_linear<std.sys.IoChild>()
-    let got = Response {}
+    let got = Vec.new<Response>()
     let failed = try {
         let port = if dev is .Some(d) { d.port } else { free(0)? }
-        if dev is .None { server.push_linear(start(app.root, app.binary, [], .Some(port), .File { path: log.clone() })?) }
-        got = exchange(port, r, signals, mut server)?
+        set.push("PORT=$port")
+        if dev is .None { server.push_linear(start(app.root, app.binary, [], set, .File { path: log.clone() })?) }
+        for r in list { got.push(exchange(port, r, signals, mut server)?) }
         Failure { code: "", message: "" }
     } catch {
         Failure { code, message } => Failure { code, message },
@@ -292,8 +365,8 @@ fn send(app: App, r: Request) -> Response needs { std.sys.Host } fails { Failure
         std.sys.IoError { kind, .. } => Failure { code: "no_answer", message: "The connection to the app failed: $kind." },
     }
     stop(move server)
-    // Its log holds the cause of a failure.
-    let said = (std.sys.Fs.read_text(log) ?? "").trim().clone()
+    // Its log holds the cause of a failure. The line per request only repeats the answer.
+    let said = std.text.join([l.clone() for l in (std.sys.Fs.read_text(log) ?? "").lines() if list.len() == 1 || !l.contains("\"method\":") || l.contains("\"level\":\"error\"")], "\n").trim().clone()
     if !failed.code.is_empty() { fail Failure { code: failed.code, message: "${failed.message}\n$said".trim().clone() } }
     if !said.is_empty() { std.sys.Stdio.eprintln(said) }
     got
@@ -431,7 +504,7 @@ fn trial(app: App, mut items: Vec<Item>) needs { std.sys.Host } fails { Failure,
     let db = uses(app.root, "moskito.db")
     let plan: std.json.Value = .Null
     let problem = try {
-        if db { plan = std.json.Value.parse(run_db(["db", "plan"], true)?.text)? } else { let _ = send(app, Request {})? }
+        if db { plan = std.json.Value.parse(run_db(["db", "plan"], true)?.text)? } else { let _ = send(app, [Request {}])? }
         ""
     } catch {
         Failure { code, message } => { if code == "stopped" { fail stopped() }; message },

@@ -25,6 +25,25 @@ test "call builds one request from its arguments" {
     assert text.headers == ["content-type: text/plain"]
 }
 
+test "a setting keeps its spaces and quotes end it" {
+    for (line, value) in [("A=\"/a b/c.db\" # x", "/a b/c.db"), ("A='x#y'", "x#y"), (" export A = b c # d", "b c"), ("A=", ""), ("BA=1", "fallback")] {
+        assert setting("A", .None, line, "", "fallback") == value
+    }
+}
+
+test "help is asked for, not passed as a value" {
+    assert helps(["db", "plan", "--help"]) && helps(["-h"]) && helps(["help", "db"])
+    assert !helps([]) && !helps(["call", "POST", "/", "--body", "-h"]) && !helps(["test", "-k", "x"])
+}
+
+test "call takes several requests, and gives each the same headers" {
+    let list = requests(["call", "POST /posts {\"title\": \"a b\"}", "get /posts?after=1", "--header", "X-A: 1"])?
+    assert list.len() == 2 && list[0].body == "{\"title\": \"a b\"}" && list[1].method == "GET" && list[1].path == "/posts?after=1"
+    assert list[0].headers == ["X-A: 1", "Content-Type: application/json"] && list[1].headers == ["X-A: 1"]
+    let wrong: Vec<Vec<str>> = [["call"], ["call", "GET /a", "GET"], ["call", "GET /a", "/b"], ["call", "GET a", "GET /b"], ["call", "GET /a", "--body"]]
+    for args in wrong { assert (try requests(args)).is_err() }
+}
+
 test "call refuses what is not one request, and never repeats a header" {
     let wrong: Vec<Vec<str>> = [
         ["call"], ["call", "GET"], ["call", "GET", "posts"], ["call", "GET", "/", "--body"], ["call", "GET", "/", "--data", "x"],

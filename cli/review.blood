@@ -1,0 +1,57 @@
+namespace moskito.cli
+
+/// What a patch does to clients and to stored data. A copy of the project gets the patch and is
+/// compiled and asked; the project and its database are only read.
+fn run_review(args: Vec<str>, json: bool) -> Reply needs { std.sys.Host } fails { Usage, Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    if args.len() != 2 || args[1].starts_with("--") { fail Usage { message: "Use moskito review <change.patch>, or git diff main | moskito review -" } }
+    let patch = std.sys.Fs.read(if args[1] == "-" { "/dev/stdin" } else { args[1] })?
+    let app = app_here()?
+    let shadow = shadow_of(app.root)?
+    let lock = hold(shadow)?
+    defer std.sys.Fs.close(move lock) ?? ()
+    let changed = "$shadow.review"
+    std.sys.Fs.remove_tree(changed)?
+    defer std.sys.Fs.remove_tree(changed) ?? ()
+    let files = Vec.new<str>()
+    tree(app.root, "", mut files)?
+    for f in files { put("$changed/$f", std.sys.Fs.read("${app.root}/$f")?)? }
+    std.sys.Fs.write("$changed/.patch", patch)?
+    // Hidden files are not part of the copy. Inside a repository, such as one for dotfiles, git would look for the files at its root.
+    let applied = step(changed, "git", ["apply", "--whitespace=nowarn", "--exclude=.*", "--exclude=*/.*", ".patch"], false, ["GIT_CEILING_DIRECTORIES=${parent(changed)}"])?
+    if !passed(applied) { fail Refusal { message: "The patch does not apply.\n".concat(said(applied)) } }
+
+    let (_, before) = examine(Place { root: app.root.clone(), source: app.root.clone(), shadow: shadow.clone() })?
+    let (_, after) = try { examine(Place { root: app.root.clone(), source: changed.clone(), shadow: shadow.clone() })? } catch {
+        Failure { code, message } => fail Failure { code, message: "With the change: $message" },
+        e => fail e,
+    }
+    let changes = api_diff(std.json.Value.parse(openapi("", "", before.routes, before.types))?, std.json.Value.parse(openapi("", "", after.routes, after.types))?)
+    let plan = if uses(changed, "moskito.db") { planned(app, shadow, uses(changed, "sql.sqlite"), json)? } else { "" }
+    let loses = ["destructive", "unknown"].any({ r => plan.contains(if json { "\"risk\":\"$r\"" } else { "Risk: $r" }) })
+    let blocked = if json { plan.contains("\"blocked\":") && !plan.contains("\"blocked\":\"\"") } else { plan.contains("\nBlocked: ") }
+    let breaking = changes.any({ c => c.breaking })
+    Reply {
+        ok: !breaking && !loses && !blocked, code: if blocked { "blocked" } else if breaking { "breaking" } else if loses { "destructive" } else { "ok" },
+        text: "API\n${if changes.is_empty() { "No changes.\n" } else { shown_changes(changes) }}${if plan.is_empty() { "" } else { "\nDatabase\n$plan\n" }}",
+        data: "{\"api\":${std.json.encode(changes)},\"database\":${if plan.is_empty() || !json { "null" } else { plan.clone() }}}",
+        message: "${if breaking { "Clients break. " } else { "" }}${if loses { "Stored data can be lost. " } else { "" }}${if blocked { "The migrations cannot be applied. " } else { "" }}Nothing was changed.",
+    }
+}
+
+/// `db plan` of the changed application in `shadow`, against a copy of the data when that is a file.
+priv fn planned(app: App, shadow: str, sqlite: bool, json: bool) -> str needs { std.sys.Host } fails { Refusal, Failure, std.sys.IoError } {
+    let db = "$shadow.review.db"
+    defer { for f in PARTS { std.sys.Fs.remove("$db$f") ?? () } }
+    let set = if uses(app.root, "sql.sqlite") { stand_in(app, db, true)? } else { Vec.new<str>() }
+    if set.is_empty() && sqlite { set.push("DATABASE_PATH=$db") }
+    // The app may need its settings to start. A link leaves the secrets in one place.
+    let env = "$shadow/.env"
+    std.sys.Fs.remove(env) ?? ()
+    if std.sys.Fs.exists("${app.root}/.env")? { std.sys.Fs.symlink("${app.root}/.env", env)? }
+    defer std.sys.Fs.remove(env) ?? ()
+    let command: Vec<str> = ["run", "app.main", "--dev", "--", "db", "plan"]
+    if json { command.push("--json") }
+    let out = step(shadow, "blood", command, false, set)?
+    if !passed(out) { fail Failure { code: "not_started", message: "With the change, db plan fails: ".concat(said(out)) } }
+    out.stdout.replace(db, "a copy of the data").trim().clone()
+}

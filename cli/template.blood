@@ -15,6 +15,7 @@ fn template(name: str, api: str, fs: Vec<Field>, version: u64) -> str {
     let indexes = joined([f.clone() for f in fs if f.table != ""], "", |f| " CREATE INDEX ${quoted("${name}_${f.name}")} ON ${quoted(name)}(${quoted(f.name)});")
     let some = filters(fs)
     let one = [f.clone() for f in fs if f.table != ""]
+    let ruled = [f.clone() for f in fs if f.limited()]
     r#"namespace app
 
 @derive(COPYsql.Row)
@@ -29,7 +30,7 @@ struct SERVICE.Input { MEMBERS }
 fn SERVICE.Row.public(r: SERVICE.Row) -> SERVICE.Output {
     SERVICE.Output { id: r.id, MAPPING }
 }
-
+RULES
 @derive(http.Api)
 service SERVICE {
     /// Up to 100 rows in id order. For the next page, pass the last id as `after`.FILTER_DOC
@@ -44,12 +45,12 @@ RELATED_API
     @moskito.effects(writes: "RESOURCE")
     @http.post(path: "/", status: 201)
     @http.body(input)
-    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database }
+    fn create(input: SERVICE.Input) -> SERVICE.Output fails { INVALIDDatabase }
 
     @moskito.effects(writes: "RESOURCE")
     @http.put(path: "/{id}")
     @http.body(input)
-    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { std.NotFound, Database }
+    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { INVALIDstd.NotFound, Database }
 
     @moskito.effects(writes: "RESOURCE")
     @http.delete(path: "/{id}", status: 204)
@@ -72,9 +73,9 @@ layer SERVICE.Sql: SERVICE needs { sql.Db, moskito.web.Log, moskito.web.RequestI
         row.public()
     }
 RELATED_SQL
-    fn create(input: SERVICE.Input) -> SERVICE.Output fails { Database } { stored(try SERVICE.insert(input))?.public() }
+    fn create(input: SERVICE.Input) -> SERVICE.Output fails { INVALIDDatabase } {CHECKED stored(try SERVICE.insert(input))?.public() }
 
-    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { std.NotFound, Database } {
+    fn update(id: i64, input: SERVICE.Input) -> SERVICE.Output fails { INVALIDstd.NotFound, Database } {CHECKED
         let found = stored(try sql"UPDATE \"RESOURCE\" SET ASSIGNMENTS WHERE id = $id RETURNING id, COLUMNS".returning_opt<SERVICE.Row>())?
         let .Some(row) = found else { fail std.NotFound {} }
         row.public()
@@ -110,6 +111,10 @@ fn SERVICE.migration(dialect: sql.Dialect) -> sql.Migration {
         row.public()
     }
 "#.replace("FIELD", f.name).replace("RELATION", relation(f)).replace("PARENT", api_name(f.table)).replace("TABLE", f.table)))
+    .replace("RULES", if ruled.is_empty() { "" } else { rules(ruled) })
+    .replace("INVALID", if ruled.is_empty() { "" } else { "SERVICE.Invalid, " })
+    .replace("CHECKED\n", if ruled.is_empty() { "\n" } else { "\n        SERVICE.check(input)?\n" })
+    .replace("CHECKED ", if ruled.is_empty() { " " } else { " SERVICE.check(input)?; " })
     .replace("FILTER_DOC", if some.is_empty() { "" } else { " The others keep equal values only." })
     .replace("FILTER_PARAMS", joined(some, "", |f| ", ${f.name}: Option<${f.base}>"))
     .replace("FILTER_TERMS", joined(some, "", |f| "\n            sql.opt(${f.name}, |x| sql.eq(sql.ident(\"${f.name}\"), x)),"))
@@ -121,6 +126,27 @@ fn SERVICE.migration(dialect: sql.Dialect) -> sql.Migration {
     .replace("INDEXES", indexes)
     .replace("MAPPING", joined(fs, ", ", |f| "${f.name}: r.${f.name}${if f.base == "str" { ".clone()" } else { "" }}"))
     .replace("VERSION", "$version")
+}
+
+/// What refuses an input that has the right types but a value outside the limits.
+fn rules(fs: Vec<Field>) -> str {
+    r#"
+/// Limits on the input that its types do not express. Answered with 422.
+@derive(Copy)
+enum SERVICE.Invalid { NAMES }
+
+impl http.Status for SERVICE.Invalid {
+    fn status(_e: Self) -> u16 { 422 }
+}
+
+fn SERVICE.check(input: SERVICE.Input) fails { SERVICE.Invalid } {BODY
+}
+"#.replace("NAMES", joined(fs, ", ", |f| api_name(f.name))).replace("BODY", joined(fs, "", |f| f.rule("SERVICE")))
+}
+
+/// Lines of a test which show that a value outside the limits of `f` is refused.
+fn refuses(f: Field, api: str, indent: str) -> str {
+    "${indent}let wrong_${f.name} = $api.fixture(mut s)FAIL${indent}wrong_${f.name}.${f.name} = ${f.wrong()}${indent}assert (try api.create(wrong_${f.name})) is .Err(http.ClientError.Response { status: 422, .. })"
 }
 
 fn tests(name: str, api: str, fs: Vec<Field>, pg: bool) -> str {
@@ -143,6 +169,7 @@ fn tests(name: str, api: str, fs: Vec<Field>, pg: bool) -> str {
                 assert (try api.create(input)) is .Err(http.ClientError.Response { status: 409, .. })" } else { "" }
     let picked = joined(some, "", |f| ", ${if f.optional { "made.${f.name}" } else { ".Some(made.${f.name})" }}")
     let fail_mark = if one.is_empty() { "" } else { "?" }
+    let refused = joined([f.clone() for f in fs if f.limited()], "", |f| refuses(f, api, "\n                ")).replace("FAIL", fail_mark)
     let nothing = ", .None".repeat(some.len())
     let flips = joined([f.clone() for f in fs if f.base == "bool"], "", |f| "
                 other.${f.name} = ${if f.optional { ".Some(false)" } else { "false" }}")
@@ -161,10 +188,10 @@ ${if pg { "@tag(\"postgres\")\n" } else { "" }}test \"$name CRUD\" {
                 let api = $api.Http.Client { base: \"http://local\" }
                 let s = moskito.db.Sequence {}
                 let input = $api.fixture(mut s)$fail_mark
-                let made = api.create(input)?$taken$related
+                let made = api.create(input)?$taken$related$refused
                 let other = $api.fixture(mut s)$fail_mark$flips
                 let last = api.create(other)?
-                assert [r.id for r in api.list(.None$picked)?] == [made.id${if some.is_empty() { ", last.id" } else { "" }}]
+                assert ${if some.is_empty() { "[r.id for r in api.list(.None)?] == [made.id, last.id]" } else if some.any({ f => f.base == "bool" || f.varies() }) { "[r.id for r in api.list(.None$picked)?] == [made.id]" } else { "api.list(.None$picked)?[0].id == made.id" }}
                 assert [r.id for r in api.list(.Some(made.id)$nothing)?] == [last.id]
                 api.remove(last.id)?
                 let _ = api.update(made.id, other)?

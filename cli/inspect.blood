@@ -170,22 +170,35 @@ fn application() -> (Project, Application) needs { std.sys.Fs, std.sys.Env, std.
     let here = std.sys.Fs.resolve(".")?
     let root = workspace(here)?
     let scope = if here == root { "" } else { here[root.len() + 1..here.len()].concat("/") }
-    let base = cache_dir()?
-    std.sys.Fs.make_dir_all(base)?
-    let id = std.hash.fnv1a(root)
-    let shadow = "$base/$id"
+    let shadow = shadow_of(root)?
     let lock = hold(shadow)?
     defer std.sys.Fs.close(move lock) ?? ()
+    examine(Place { root: root.clone(), source: root, shadow, scope })?
+}
 
+/// The copy of the project at `root` that the compiler works on. Another copy would mean another
+/// full compilation, so everything that needs one shares it.
+fn shadow_of(root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
+    let base = cache_dir()?
+    std.sys.Fs.make_dir_all(base)?
+    "$base/${std.hash.fnv1a(root)}"
+}
+
+/// A project at `root`, and the files to read it from: its own or those of a changed version.
+struct Place { root: str, source: str, shadow: str, scope: str = "" }
+
+/// Reads the application. The caller holds `shadow`.
+fn examine(at: Place) -> (Project, Application) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Refusal, Failure, std.sys.IoError, std.json.Bad } {
+    let Place { root, source, shadow, scope } = at.clone()
     let hash = std.hash.Fnv64.new()
     // The answer also depends on this executable, the compiler and the directory asked from.
     std.hash.Fnv64.update(mut hash, std.sys.Fs.read(std.sys.Process.self_path()?)?)
     std.hash.Fnv64.update(mut hash, said(blood(root, ["--version"])?))
     std.hash.Fnv64.update(mut hash, scope)
-    let services = mirror(root, shadow, scope, mut hash)?
+    let services = mirror(source, shadow, scope, mut hash)?
     let project = Project { root: root.clone(), shadow: shadow.clone(), scope: scope.clone(), services, key: std.hash.Fnv64.finish(hash) }
 
-    let saved = "$shadow.facts"
+    let saved = "$shadow${if source == root { "" } else { ".review" }}.facts"
     if std.sys.Fs.exists(saved)? {
         // An unreadable result is simply computed again.
         if (try std.json.decode<Cached>(read(saved)?)) is .Ok(last) {

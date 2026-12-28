@@ -7,6 +7,7 @@ moskito new blog && cd blog
 moskito generate resource users email:string:unique name:string
 moskito generate resource posts title:string body:text author:users published:bool --dry-run
 moskito generate resource posts title:string body:text author:users published:bool
+moskito generate field posts rating:int:1..5 --default 3
 moskito dev                         # builds, migrates, serves, and reloads when you edit
 moskito call GET /posts             # in another terminal
 moskito check && moskito test
@@ -34,7 +35,9 @@ A server never changes the schema. With migrations pending it refuses to start a
 | `int`, `float`, `bool` | `i64`, `f64`, `bool` | not `float` |
 | an existing resource, such as `author:users` | `author_id: i64` | yes |
 
-Add `?` for a value that may be missing (`bio:text?`) and `:unique` for one that may not repeat (`email:string:unique`).
+Add `?` for a value that may be missing (`bio:text?`), `:unique` for one that may not repeat (`email:string:unique`), and limits for an `int` or for the length in bytes of a string (`rating:int:1..5`, `title:string:1..80`, `pages:int:1..`). A value outside its limits is answered with 422. The API enforces limits, not the database.
+
+`moskito generate field <resource> <name:type> [--default <value>]` adds one field to a resource that exists: to its types, queries, limits and tests, with a new migration. Rows that exist get the default, which is empty, `false`, 0 or the lower limit unless you pass one, and no value for a field with `?`. It edits the code that is there, so your own changes stay. Every query for whole rows gets the column and other queries stay as they are. When it does not recognize a part, it says which and writes nothing. A reference has to be added by hand, and lists do not filter by the new field.
 
 - `GET` on the collection returns up to 100 rows in ID order. Pass the last ID as `?after=` for the next page. The filters above match exact values: `?author_id=3&published=true`.
 - `POST` creates a row. `GET`, `PUT` (full replacement) and `DELETE` take an ID in the path.
@@ -44,7 +47,7 @@ Add `?` for a value that may be missing (`bio:text?`) and `:unique` for one that
 
 Resource names are literal paths and table names. Use lowercase ASCII names starting with a letter and containing only letters, digits and underscores, up to 63 bytes. The primary key `id` is automatic.
 
-Generate from the workspace root. Keep the five indented `// moskito:` lines in `app/main.blood`. They mark routes, service dependencies, handlers, migrations and layers. Migration versions count existing `.migration(_dialect)` registrations in that file. Keep them in order. Review versions when adding manual migrations or merging branches.
+Generate from the workspace root. Keep the five indented `// moskito:` lines in `app/main.blood`. They mark routes, service dependencies, handlers, migrations and layers. A new migration gets the version after the highest one in `app/`. Keep them in order. Review versions when adding manual migrations or merging branches.
 
 `new` and `generate` accept `--dry-run` and `--json`. Their schema version 1 includes `ok`, `code`, `message`, `dry_run`, `create` (paths) and `edits` (insertions with their markers). Exit 0 means success, 1 means refusal or I/O failure, 2 means usage error. Each file is published atomically on filesystems supporting hard links. A write failure can leave some new files in place. Avoid concurrent manual edits while generating.
 
@@ -54,6 +57,8 @@ Generate from the workspace root. Keep the five indented `// moskito:` lines in 
 | --- | --- |
 | `moskito dev` | Builds, applies pending migrations, serves, and does it again when a `.blood` file, `.env` or `package.lock` changes |
 | `moskito call <METHOD> </path> [--body JSON] [--header 'Name: value']` | Sends one request to the running `dev`, or to the app started just for it |
+| `moskito call [--fresh \| --copy] 'POST /posts {"title":"a"}' 'GET /posts'` | Sends several, in order. `--fresh` uses an empty database, `--copy` a copy of yours, both with every migration applied |
+| `moskito review <change.patch>` | What a patch [breaks for clients and in the data](#review-a-change), without applying it |
 | `moskito routes`, `moskito explain <route id or resource>` | The table and the detail view of [`inspect`](#inspect) |
 | `moskito db <args>` | Runs the app's own [`db` commands](../packages/db/README.md), such as `db plan` and `db migrate` |
 | `moskito check` | `blood check`, `blood lint` and, with an `openapi.json`, [`api diff`](#api-contract). Runs and reports all of them |
@@ -62,7 +67,7 @@ Generate from the workspace root. Keep the five indented `// moskito:` lines in 
 
 - **`dev` keeps the last good version running.** A failed build or a refused migration is shown, and the old server goes on. A destructive migration needs your approval: run the `db migrate --approve` it shows as `moskito db ...`, then save a file. Migrations run before the old server stops, so for a moment it works with the new schema.
 - **Port:** `PORT`, then `.env`, then the default in `Settings`. `dev` and `call` pass it to the app as `PORT`.
-- **`call`** exits 0 below status 400 and 1 otherwise. With `--json`, `data` is `{status, headers, body, duration_ms}`, and `body` is JSON when the response is. It gives up after 60 seconds, so it does not suit streams. The log of an app started just for the request goes to stderr. That app uses the real database.
+- **`call`** exits 0 below status 400 and 1 otherwise. With `--json`, `data` is `{status, headers, body, duration_ms}`, and `body` is JSON when the response is. It gives up after 60 seconds, so it does not suit streams. The log of an app started just for the request goes to stderr. That app uses the real database unless you pass `--fresh` or `--copy`, which need SQLite and are deleted afterwards. A copy made while another program writes can be inconsistent. With several requests, exit 0 means that all were answered, whatever the status, and `data` is a list.
 - **Ctrl-C or SIGTERM** ends `dev` and `call` with everything they started. After `kill -9`, the server stays and has to be stopped by hand.
 - **`doctor`** builds the app and asks it, which creates an empty SQLite file when there is none. It never prints the value of a setting.
 - Builds are kept beside the copies that `inspect` makes, not in the project.
@@ -106,10 +111,21 @@ Both use what `inspect` finds, so the document cannot drift from the code. It in
 
 A change is **breaking** when a client that worked before can fail or silently get different data: a removed route, field or parameter, a new required input, a narrower request type, a wider response type, a new response enum value or a renamed operation. With `--json`, `data` lists `{breaking, route, at, message}` and `code` is `breaking`.
 
+### Review a change
+
+```sh
+moskito review change.patch
+git diff main | moskito review -
+```
+
+This applies the patch to a private copy and prints what `api diff` finds, and `db plan` against a copy of the SQLite data. With PostgreSQL the plan reads the database that `DATABASE_URL` names. The project and its data stay as they are. Exit 1 means that clients break, stored data can be lost or a migration cannot be applied; with `--json`, `data` is `{api, database}`. Changes to hidden files are left out.
+
+**It builds and runs the changed app**, so review only code that you would run. It does not run the tests, and it cannot see changes in behaviour that keep the types.
+
 ## Cloudflare Workers
 
 `moskito generate cloudflare [--moskito <checkout>] [--dry-run] [--json]` adds a `worker/` folder that serves the project's `app/` on Cloudflare Workers, with its data in a SQLite Durable Object. Run it with `cd worker && npm install && npm run dev`. PostgreSQL projects are refused. See [`packages/cloudflare/README.md`](../packages/cloudflare/README.md), above all on migrations.
 
 ## Tests
 
-Run `cli/tests/new.sh` for SQLite, `cli/tests/new.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/tests/inspect.sh` checks `inspect` against a running app, and `cli/tests/commands.sh` the everyday commands (both need `python3`). The latter takes `use`, `check`, `dev` or `drivers` to run one part. `cli/tests/cloudflare.sh` verifies `moskito generate cloudflare` end to end under `wrangler dev --local`.
+Run `cli/tests/new.sh` for SQLite, `cli/tests/new.sh none` for HTTP only, or set `DATABASE_URL` to an empty, disposable PostgreSQL database ending in `_test` for the PostgreSQL run. Override the test port with `MOSKITO_SMOKE_PORT`. `cli/tests/inspect.sh` checks `inspect` against a running app, and `cli/tests/commands.sh` the everyday commands (both need `python3`). The latter takes `use`, `check`, `review`, `dev` or `drivers` to run one part. `cli/tests/cloudflare.sh` verifies `moskito generate cloudflare` end to end under `wrangler dev --local`.

@@ -135,6 +135,7 @@ impl http.Status for Database {
 **Your API**
 - Typed routes whose declared errors turn into HTTP statuses.
 - Generated CRUD with relations between resources, list filters and tests.
+- Limits such as `rating:int:1..5`, and `generate field` to add a field to code you have already changed.
 - OpenAPI export, and `api diff` to catch changes that would break a client.
 
 **Your data**
@@ -167,6 +168,13 @@ posts.create  POST /posts  201
   handler app.Posts.Sql app/posts.blood:60
   test    app.posts CRUD app/posts_tests.blood:8
 …
+```
+
+Two commands save the most work on an app that already exists. `call` can try several requests on an empty database or on a copy of yours, and `review` tells what a patch breaks without applying it:
+
+```sh
+moskito call --copy 'POST /posts {"title":"Hi","body":"First","published":true}' 'GET /posts'
+git diff main | moskito review -
 ```
 
 Every command takes `--json`, with stable codes and exit statuses. The one exception is `dev`, which prints text. `moskito doctor` checks the toolchain, project, settings, database and port, and suggests a fix for what is wrong. No model, key or hosted service is involved: "AI-first" means easy to discover, run and verify.

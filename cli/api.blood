@@ -4,11 +4,37 @@ namespace moskito.cli
 /// `exit` is set when `text` is the output of another program, to be passed on as it is.
 struct Reply { ok: bool = true, code: str = "ok", message: str = "", text: str = "", data: str = "null", exit: Option<u8> = .None }
 
-const COMMANDS: str = "Commands: new, generate, upgrade, dev, call, routes, explain, db, check, test, doctor, inspect, openapi, api diff. See cli/README.md."
+const COMMANDS: str = r#"moskito new <name> [--db sqlite|postgres|none]
+moskito generate resource <name> <field:type>...     types: string text int float bool, or a resource
+moskito generate field <resource> <field:type> [--default <value>]
+      field:type?  may be missing    field:type:unique    field:type:1..5  limits a number or a length
+moskito generate cloudflare
+moskito upgrade                                      replace the framework in vendor/
+moskito routes                                       every route
+moskito explain <route id or resource>               types, errors, source and tests of a route
+moskito call <METHOD> </path> [--body JSON] [--header 'Name: value']...
+moskito call [--fresh | --copy] 'POST /posts {"title":"a"}' 'GET /posts'...
+      several requests in order; --fresh uses an empty database, --copy a copy of yours
+moskito check                                        blood check, blood lint and api diff
+moskito test [-k <name>]                             blood test
+moskito review <change.patch>                        what a patch breaks for clients and in the data
+moskito db plan | migrate [--dry-run] [--approve <hash>] | schema | diff
+moskito dev                                          serve, and reload on every edit
+moskito doctor                                       find out why nothing works
+moskito openapi, moskito api diff <old.json> [<new.json>]
+All but dev take --json. new, generate and upgrade take --dry-run."#
+
+/// Whether `args` ask for help, and do not just end in a value that looks like it.
+fn helps(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    let last = args[args.len() - 1].clone()
+    args[0] == "help" || ((last == "--help" || last == "-h") && (args.len() < 2 || !args[args.len() - 2].starts_with("--")))
+}
 
 /// Runs one command and prints its reply. Every command shares this JSON envelope and these exit
 /// codes: 0 for success, 1 for a refusal or failure, 2 for wrong usage.
 fn answer(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.is_empty() || helps(args) { std.sys.Stdio.write_out("$COMMANDS\n")?; return if args.is_empty() { 2 } else { 0 } }
     let words = [a.clone() for a in args if a != "--json"]
     let json = args.contains("--json")
     let r = try { reply(words, json)? } catch {
@@ -36,6 +62,7 @@ fn reply(args: Vec<str>, json: bool = false) -> Reply needs { std.sys.Host } fai
     match what {
         "dev" => { run_dev()?; Reply {} },
         "call" => run_call(args)?,
+        "review" => run_review(args, json)?,
         "db" => run_db(args, json)?,
         "check" => run_check()?,
         "test" => run_test(args, json)?,
@@ -51,15 +78,17 @@ fn reply(args: Vec<str>, json: bool = false) -> Reply needs { std.sys.Host } fai
         "api" => {
             let changes = run_api_diff(args)?
             let breaking = [true for c in changes if c.breaking].len()
-            let text = ""
-            for c in changes { text.push("${if c.breaking { "BREAKING" } else { "ok      " }}  ${c.route}  ${c.at} ${c.message}\n") }
             Reply {
-                ok: breaking == 0, code: if breaking == 0 { "ok" } else { "breaking" }, text, data: std.json.encode(changes),
+                ok: breaking == 0, code: if breaking == 0 { "ok" } else { "breaking" }, text: shown_changes(changes), data: std.json.encode(changes),
                 message: if changes.is_empty() { "No changes." } else { "$breaking breaking, ${changes.len() - breaking} compatible." },
             }
         },
-        _ => fail Usage { message: COMMANDS },
+        _ => fail Usage { message: "No command '$what'.\n$COMMANDS" },
     }
+}
+
+fn shown_changes(changes: Vec<Change>) -> str {
+    std.text.join(["${if c.breaking { "BREAKING" } else { "ok      " }}  ${c.route}  ${c.at} ${c.message}\n" for c in changes], "")
 }
 
 /// Writes the API of the project in the current directory, for clients and for `api diff`.
