@@ -1,0 +1,145 @@
+namespace moskito.work
+
+service Counter { fn add(n: u64); fn total() -> u64 }
+layer Live: Counter {
+    let sum: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn add(n: u64) { let _ = sum.fetch_add(n, .Relaxed) }
+    fn total() -> u64 { sum.load(.Relaxed) }
+}
+
+test "reply, dropped job, full queue and timeout" {
+    let gate = std.sync.WaitFlag.new()
+    defer gate.close()
+    provide { std.tasks.PoolTasks, Live } {
+        run<Ask<u64, u64>, ()>(1, 1, |move job: Ask<u64, u64>| {
+            if job.item == 0 { drop_ask(move job) } else {
+                if job.item == 1 { let _ = gate.wait_timeout(2000000000) }
+                answer(move job, |n: u64| { Counter.add(n); n * 2 })
+            }
+        }, |q: std.sync.Sink<Ask<u64, u64>>| {
+            defer gate.notify_all()
+            assert ask<u64, u64>(q, 5, 1000000000) is .Ok(10)
+            assert ask<u64, u64>(q, 0, 1000000000) is .Err(.Closed)
+            assert ask<u64, u64>(q, 1, 1000000) is .Err(.Timeout) // Its job still holds the worker.
+            assert ask<u64, u64>(q, 2, 1000000) is .Err(.Timeout) // Waits in the only slot.
+            assert ask<u64, u64>(q, 3, 1000000) is .Err(.Full)
+        })
+        assert Counter.total() == 8
+    }
+}
+
+@derive(Copy)
+struct Stopped {}
+
+fn stop(q: std.sync.Sink<u64>) -> u64 fails { Stopped } {
+    assert q.send(8).is_ok()
+    assert q.send(4).is_ok()
+    fail Stopped {}
+}
+
+fn failing() -> u64 needs { Counter, std.tasks.Tasks } fails { Stopped } {
+    let gate = std.sync.WaitFlag.new()
+    defer gate.close()
+    run<u64, u64>(1, 2, |move n: u64| {
+        let _ = gate.wait_timeout(2000000000)
+        Counter.add(n)
+    }, |q: std.sync.Sink<u64>| {
+        defer gate.notify_all()
+        stop(q)?
+    })
+}
+
+test "body failure reaches the caller after the service drains" {
+    provide { std.tasks.PoolTasks, Live } {
+        assert (try failing()) is .Err(Stopped {})
+        assert Counter.total() == 12
+    }
+}
+
+service Publisher { fn submit(n: u64) -> std.Result<(), std.sync.SendError<u64>> }
+layer Publish(q: std.sync.Sink<u64>): Publisher {
+    fn submit(n: u64) -> std.Result<(), std.sync.SendError<u64>> { q.try_send(n) }
+}
+
+test "layer sees full and accepted work drains on return" {
+    let gate = std.sync.WaitFlag.new()
+    defer gate.close()
+    let entered = std.sync.WaitFlag.new()
+    defer entered.close()
+    provide { std.tasks.PoolTasks, Live } {
+        let late = run<u64, std.sync.Sink<u64>>(1, 1, |move n: u64| {
+            entered.notify_all()
+            let _ = gate.wait_timeout(2000000000)
+            Counter.add(n)
+        }, |q: std.sync.Sink<u64>| {
+            provide { Publish(q) } {
+                defer gate.notify_all()
+                assert Publisher.submit(1).is_ok()
+                assert entered.wait_timeout(1000000000)
+                assert Publisher.submit(2).is_ok()
+                assert Publisher.submit(4) is .Err(.Full { item: 4 })
+                q.share()
+            }
+        })
+        defer late.release()
+        assert late.try_send(8) is .Err(.Closed { item: 8 })
+        assert Counter.total() == 3
+    }
+}
+
+test "four producers deliver each message exactly once" {
+    let counts = Vec.zeroed_atomic_u64(1000)
+    provide { std.tasks.PoolTasks } {
+        run<u64, ()>(4, 13, |move n: u64| {
+            let _ = counts[n].fetch_add(1, .Relaxed)
+        }, |q: std.sync.Sink<u64>| {
+            std.tasks.parallel_for(4, |i: u64| {
+                for j in 0..250 {
+                    if q.send(i * 250 + j) is .Err(_) { break }
+                }
+            })
+        })
+    }
+    for i in 0..1000 { assert counts[i].load(.Relaxed) == 1 }
+}
+
+test "two jobs wait for each other" {
+    let a = std.sync.WaitFlag.new()
+    defer a.close()
+    let b = std.sync.WaitFlag.new()
+    defer b.close()
+    provide { std.tasks.PoolTasks, Live } {
+        let answer = run<bool, str>(2, 2, |move first: bool| {
+            if first {
+                a.notify_all()
+                if b.wait_timeout(1000000000) { Counter.add(1) }
+            } else {
+                b.notify_all()
+                if a.wait_timeout(1000000000) { Counter.add(1) }
+            }
+        }, |q: std.sync.Sink<bool>| {
+            assert q.send(true).is_ok()
+            assert q.send(false).is_ok()
+            "done"
+        })
+        assert answer == "done"
+        assert Counter.total() == 2
+    }
+}
+
+fn process(n: u64) needs { Counter } fails { Stopped } {
+    if n == 0 { fail Stopped {} }
+    Counter.add(n)
+}
+
+test "one failure leaves the worker running" {
+    provide { std.tasks.PoolTasks, Live } {
+        run<u64, ()>(1, 2, |move n: u64| {
+            try { process(n)? } catch { Stopped {} => Counter.add(1) }
+        }, |q: std.sync.Sink<u64>| {
+            assert q.send(0).is_ok()
+            assert q.send(2).is_ok()
+        })
+        assert Counter.total() == 3
+    }
+}
