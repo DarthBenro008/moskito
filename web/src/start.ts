@@ -1,6 +1,15 @@
 import { createMiddleware, createCsrfMiddleware, createStart } from '@tanstack/react-start';
 import { isMarkdownPreferred } from 'fumadocs-core/negotiation';
-import { docsRoute } from '@/lib/shared';
+import { docsRoute, githubUrl } from '@/lib/shared';
+
+const gitRedirectMiddleware = createMiddleware().server(async ({ next, request }) => {
+  const url = new URL(request.url);
+  if (url.hostname === 'git.moskito.dev') {
+    const path = url.pathname === '/' ? '' : url.pathname;
+    return Response.redirect(`${githubUrl}${path}${url.search}`, 302);
+  }
+  return next();
+});
 
 const csrfMiddleware = createCsrfMiddleware({
   filter: (ctx) => ctx.handlerType === 'serverFn',
@@ -36,6 +45,6 @@ const llmMiddleware = createMiddleware().server(async ({ next, request }) => {
 
 export const startInstance = createStart(() => {
   return {
-    requestMiddleware: [csrfMiddleware, llmMiddleware],
+    requestMiddleware: [gitRedirectMiddleware, csrfMiddleware, llmMiddleware],
   };
 });
