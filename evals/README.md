@@ -50,7 +50,32 @@ python3 evals/harness.py report evals/results/runs.jsonl
 
 Override the Moskito checkout or prebuilt binary with `--moskito-root <path>` / `--moskito-bin <path>`, and the model with `--model <id>`.
 
-## Results (`d8ec173`, `claude-haiku-5-5`, December 2026)
+## Results on existing apps (`18573cb`, `claude-haiku-5-5`, December 2026)
+
+Raw records: [40 runs](results/existing-app.jsonl). Tokens are totals, cached input included. Two agents ran at a time and nothing else ran on the machine. Every run passed.
+
+| Task | Arm | Median tokens | Range | Median turns | Median time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Add an action and a filter | plain | 1,190,184 | 488,052–2,389,258 | 28 | 214 s |
+| Add an action and a filter | moskito | 459,158 | 385,249–1,153,634 | 20 | 192 s |
+| Add a field | plain | 814,566 | 335,804–1,735,837 | 24 | 191 s |
+| Add a field | moskito | 408,388 | 265,369–453,649 | 15 | 173 s |
+| Fix two bugs | plain | 316,833 | 245,957–417,109 | 20 | 170 s |
+| Fix two bugs | moskito | 291,313 | 187,827–323,964 | 16 | 196 s |
+| Review a risky change | plain | 200,631 | 171,475–397,764 | 11 | 121 s |
+| Review a risky change | moskito | 201,483 | 174,956–248,571 | 10 | 136 s |
+
+The goal in the [PRD](../docs/PRD.md) (25% fewer tokens on changes to an unfamiliar project) is met for the two features (61% and 50% fewer) and missed for fixing bugs (8% fewer) and reviewing (no difference). The ranges overlap in every row. An exact rank test gives p = 0.06 for each of the two features, 0.31 for the bugs and 0.84 for the review, so the last two show nothing.
+
+How to read this:
+
+- **Moskito was changed for three of these tasks.** In the first round below it lost all three. From those transcripts came `generate field`, `review`, `call --fresh` and a shorter `AGENTS.md`. These rows show that the changes work on the tasks they were made for, and less about other tasks.
+- **`add_action` is the check on that**, with the reservation in its description above. In the transcripts we read, plain agents spent many turns looking up how a failure becomes a status and how a query parameter is read. A Moskito project has an example of the first in `app/database.blood`, including a 409.
+- **The two rounds cannot be compared with each other.** The first ran on a busy machine with a shared network, so the drop for either arm is not all due to Moskito.
+- **One run was counted wrong at first**, in Moskito's favour. An agent that a background command wakes up again reports its usage in parts, and only the last part was read (56,590 instead of 1,153,634 tokens). All 40 runs were counted again from their transcripts and only that one changed. The first round has no such run.
+- **`fix_bug` and `review_change` leave little to save.** The apps are small, so reading them is most of the cost in both arms. In `fix_bug`, four of five Moskito agents used `moskito call --fresh`, and all five still started a server by hand to check `./start.sh`.
+
+## First round (`d8ec173`, `claude-haiku-5-5`, December 2026)
 
 Raw records: [40 main runs](results/runs.jsonl), [10 repeated reviews](results/review-repaired.jsonl), [1 extra run](results/fix-bug-extra.jsonl). Tokens are totals, cached input included, of the runs that passed.
 
@@ -64,17 +89,18 @@ Raw records: [40 main runs](results/runs.jsonl), [10 repeated reviews](results/r
 | Fix two bugs | moskito | 5/5 | 362,020 | 289,194–439,641 | 178 s |
 | Review a risky change | plain | 5/5 | 223,532 | 149,207–226,931 | 0 s |
 | Review a risky change | moskito | 5/5 | 249,797 | 131,222–717,461 | 54 s |
-| Review, first round | plain | 5/5 | 264,205 | 71,423–380,144 | 0 s |
-| Review, first round | moskito | 5/5 | 312,671 | 227,253–881,396 | 0 s |
+| Review, before the repair | plain | 5/5 | 264,205 | 71,423–380,144 | 0 s |
+| Review, before the repair | moskito | 5/5 | 312,671 | 227,253–881,396 | 0 s |
 
 Moskito costs 88% fewer tokens for a new CRUD API, where every Moskito run was below every plain one. It costs more on the three tasks that work on an existing app, so the goal in the [PRD](../docs/PRD.md) (25% fewer on changes to an unfamiliar project) is missed. In those tasks agents often read the framework's source in `vendor/`, because the generated `AGENTS.md` did not say how to review a change.
 
 What went wrong, so you can judge the numbers:
 
+- **Agents shared one network.** Two ran at a time, and in at least two Moskito `fix_bug` runs one got answers from the other's server and spent turns on that. Each run has had its own network since.
 - **The machine was busy.** Builds queued behind other work. Queue time does not count towards the timeout, but agents noticed stalled commands and spent turns on them. In `add_field` the Moskito runs queued much longer than the plain ones, so read nothing into that row.
 - **The one failure is a timeout** of a plain `add_field` run whose agent waited in a loop that could not end. It says little about plain Blood.
 - **Timings are not published.** `wall_time_s` is wrong when an agent runs several commands at once: their queue times are added up, and some runs show 0 seconds.
-- **The review task was repaired and repeated** after the first round. Its proposed change used the reserved word `region` as a field, so it did not compile in either arm. Both rounds are in the table.
+- **The review task was repaired and repeated** after these runs. Its proposed change used the reserved word `region` as a field, so it did not compile in either arm. Both rounds are in the table.
 - **A login expired** during the first attempt. Its 72 starts without a result are left out, and so is one Moskito `add_field` run that it cut off. That run was repeated.
 - **One extra plain `fix_bug` run** (653,934 tokens, passed) finished in a queue that was being shut down after the task had moved to another one. It is not in the table.
 

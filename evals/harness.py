@@ -693,6 +693,9 @@ def run_claude(work_dir: Path, arm: str, prompt: str, model: str, timeout_s: int
     return {"exit_code": exit_code, "wall_time_s": round(max(0.0, raw_s - busy_s), 2), "busy_wait_s": round(busy_s, 2), "timed_out": timed_out, "turn_limit_exceeded": turn_limit, "stderr": err_text}
 
 
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
 def parse_transcript(path: Path) -> dict[str, Any]:
     usage_by_id: dict[str, dict[str, Any]] = {}
     seen_msgs: set[str] = set()
@@ -731,8 +734,9 @@ def parse_transcript(path: Path) -> dict[str, Any]:
                         failed = b.get("is_error") is True or bool(re.search(r"Exit code [1-9]\d*", txt)) or any(ln.strip().startswith(("error:", "error[")) or "FAILED" in ln for ln in txt.splitlines())
                         pending[str(b.get("tool_use_id", ""))]["passed"] = not failed
             elif et == "result":
-                if isinstance(evt.get("num_turns"), int): res_turns = evt["num_turns"]
-                if isinstance(evt.get("usage"), dict): res_usage = evt["usage"]
+                # An agent that a background command wakes up again reports each part on its own.
+                if isinstance(evt.get("num_turns"), int): res_turns = (res_turns or 0) + evt["num_turns"]
+                if isinstance(evt.get("usage"), dict): res_usage = {k: (res_usage or {}).get(k, 0) + int(evt["usage"].get(k, 0) or 0) for k in USAGE_KEYS}
                 if evt.get("is_error"): res_err = str(evt.get("result") or evt.get("error") or "result error")
     if res_usage:
         in_t, out_t = int(res_usage.get("input_tokens", 0) or 0), int(res_usage.get("output_tokens", 0) or 0)

@@ -181,16 +181,17 @@ Every command takes `--json`, with stable codes and exit statuses. The one excep
 
 ### Does it save tokens?
 
-For building something new, a lot. For changing an app that already exists, not yet. We gave Claude Haiku 5.5 the same four tasks in a Moskito project and in a plain Blood project with equally detailed notes, five times each, and checked every result with hidden tests.
+For new code, and for new features in an app that already exists, yes. For fixing bugs and reviewing changes it makes no clear difference. We gave Claude Haiku 5.5 the same tasks in a Moskito project and in a plain Blood project with equally detailed notes, five times each, and checked every result with hidden tests. All 50 runs below passed.
 
-| Task | Plain Blood, tokens | Moskito, tokens | Moskito uses | Plain Blood passed | Moskito passed |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Build a CRUD API | 4.05M | 500k | **88% fewer** | 5/5 | 5/5 |
-| Add a field to an existing app | 894k | 960k | 7% more | 4/5 | 5/5 |
-| Fix two bugs | 247k | 362k | 47% more | 5/5 | 5/5 |
-| Review a risky change | 224k | 250k | 12% more | 5/5 | 5/5 |
+| Task | Plain Blood, tokens | Moskito, tokens | Moskito uses |
+| --- | ---: | ---: | ---: |
+| Build a CRUD API | 4.05M | 500k | **88% fewer** |
+| Add an action and a filter to an existing app | 1.19M | 459k | **61% fewer** |
+| Add a field to an existing app | 815k | 408k | **50% fewer** |
+| Fix two bugs | 317k | 291k | 8% fewer, within the noise |
+| Review a risky change | 201k | 201k | the same |
 
-Median tokens of the runs that passed, cached input included. Our goal for changes to an existing app is 25% fewer, and we miss it. Five runs show large differences, not small ones. Builds queued on a busy machine, which made some agents spend extra turns, most of all Moskito's in the second row; the one failure is a timeout on that machine. The review was repeated after we fixed a mistake in the task (first round: 18% more). [Method, raw results and what went wrong](evals/README.md).
+Median tokens, cached input included. Our goal for changes to an existing app is 25% fewer: features meet it, fixes and reviews do not. In a first round Moskito cost more than plain Blood on the last three tasks. We read what the agents did, added `generate field`, `review` and `call --fresh` for exactly that work, and measured those tasks again, so expect them to flatter us. No command was made for the second task. The first row is from the first round. Five runs show large differences, not small ones. [Method, raw results and what went wrong](evals/README.md).
 
 ## Limits and what's next
 

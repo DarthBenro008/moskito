@@ -429,6 +429,10 @@ class EvalTests(unittest.TestCase):
             m = parse_transcript(tp)
             self.assertEqual((m["input_tokens"], m["cached_tokens"], m["output_tokens"], m["total_tokens"]), (300, 600, 100, 1000))
             self.assertEqual((m["turns"], m["compiler_runs"], m["first_compile_passed"], m["corrective_iterations"], m["external_lookups"]), (2, 2, False, 1, 0))
+            # An agent that a background command wakes up again ends with one result per part. All of them count.
+            with tp.open("a") as f: f.write(json.dumps({"type": "result", "num_turns": 1, "usage": {"input_tokens": 4, "output_tokens": 6, "cache_read_input_tokens": 90}}) + "\n")
+            m = parse_transcript(tp)
+            self.assertEqual((m["turns"], m["input_tokens"], m["cached_tokens"], m["output_tokens"], m["total_tokens"]), (3, 304, 690, 106, 1100))
             summary, md = summarize_and_render([
                 {"run_id": "crud__plain__t1", "task_id": "crud", "arm": "plain", "trial": 1, "status": "pass", "passed": True, "wall_time_s": 40.0, "busy_wait_s": 2.0, "input_tokens": 300, "cached_tokens": 600, "output_tokens": 100, "total_tokens": 1000, "turns": 2, "first_compile_passed": False, "grade_summary": "all checks passed"},
                 {"run_id": "crud__plain__t2", "task_id": "crud", "arm": "plain", "trial": 2, "status": "infra_error", "passed": False, "wall_time_s": 1.0, "busy_wait_s": 0.0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "total_tokens": 0, "turns": 0, "infra_error": "429"},
