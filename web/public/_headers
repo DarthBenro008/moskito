@@ -1,0 +1,7 @@
+# without a charset, browsers misread characters such as µ
+/*.md
+  ! Content-Type
+  Content-Type: text/markdown; charset=utf-8
+/*.txt
+  ! Content-Type
+  Content-Type: text/plain; charset=utf-8

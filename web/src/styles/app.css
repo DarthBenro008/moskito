@@ -1,0 +1,179 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+@theme {
+  --color-brand: #ea580c;
+  --color-brand-hover: #f97316;
+  --color-brand-deep: #c2410c;
+  --color-ink: #0c0a09;
+  --color-bone: #fffdfa;
+  /* the brand orange as text: deeper on light surfaces, for contrast */
+  --color-brand-text: #c2410c;
+
+  --font-sans: 'Archivo', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'Martian Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+}
+
+:root,
+.dark .mk-flip {
+  --color-brand-text: #c2410c;
+  --mk-string: #4d6b1f;
+  --mk-attribute: #8a5a00;
+  --mk-type: #1f5f7a;
+  --color-fd-background: #fffdfa;
+  --color-fd-foreground: #1a1411;
+  --color-fd-muted: #f8f1e8;
+  --color-fd-muted-foreground: #6b5c51;
+  --color-fd-popover: #fffdfa;
+  --color-fd-popover-foreground: #1a1411;
+  --color-fd-card: #fcf7f0;
+  --color-fd-card-foreground: #1a1411;
+  --color-fd-border: rgb(26 20 17 / 0.13);
+  --color-fd-primary: #c2410c;
+  --color-fd-primary-foreground: #fffdfa;
+  --color-fd-secondary: #f6ede2;
+  --color-fd-secondary-foreground: #1a1411;
+  --color-fd-accent: rgb(234 88 12 / 0.1);
+  --color-fd-accent-foreground: #1a1411;
+  --color-fd-ring: #ea580c;
+}
+
+.dark,
+:root:not(.dark) .mk-flip {
+  --color-brand-text: #f97316;
+  --mk-string: #b9cf8a;
+  --mk-attribute: #f0b56b;
+  --mk-type: #93c5d8;
+  --color-fd-background: #090807;
+  --color-fd-foreground: #f6ede3;
+  --color-fd-muted: #1c1714;
+  --color-fd-muted-foreground: #b3a598;
+  --color-fd-popover: #13100e;
+  --color-fd-popover-foreground: #f6ede3;
+  --color-fd-card: #13100e;
+  --color-fd-card-foreground: #f6ede3;
+  --color-fd-border: rgb(253 246 238 / 0.11);
+  --color-fd-primary: #f97316;
+  --color-fd-primary-foreground: #1a1411;
+  --color-fd-secondary: #1c1714;
+  --color-fd-secondary-foreground: #f6ede3;
+  --color-fd-accent: rgb(234 88 12 / 0.16);
+  --color-fd-accent-foreground: #fdf6ee;
+  --color-fd-ring: #ea580c;
+}
+
+.dark #nd-sidebar {
+  --color-fd-muted: #1c1714;
+  --color-fd-secondary: #1c1714;
+  --color-fd-muted-foreground: #b3a598;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+::selection {
+  background: #ea580c;
+  color: #1a1411;
+}
+
+/* Martian Mono is wide. Its narrow cut fits code. */
+code,
+pre,
+kbd,
+samp,
+.font-mono {
+  font-stretch: 75%;
+}
+
+/* Landing page */
+
+/* a band in the colors of the other theme */
+@utility mk-flip {
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+}
+
+/* the home header is opaque, or the bands below tint it */
+#nd-nav > nav {
+  background: var(--color-fd-background);
+  backdrop-filter: none;
+}
+
+/* the running track: the same in both themes */
+@utility mk-track {
+  --color-fd-background: #ea580c;
+  --color-fd-foreground: #0c0a09;
+  --color-fd-muted-foreground: #0c0a09;
+  --color-fd-border: rgb(12 10 9 / 0.35);
+  --color-fd-ring: #0c0a09;
+  color: #0c0a09;
+  background: #ea580c
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .05 0 0 0 0 .04 0 0 0 0 .03 0 0 0 .55 -.2'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)' opacity='.5'/%3E%3C/svg%3E");
+}
+
+@utility mk-display {
+  font-stretch: 125%;
+  font-weight: 800;
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+
+@utility mk-page {
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--fd-layout-width);
+  padding-inline: 1rem;
+}
+
+@utility mk-link {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: #ea580c;
+  text-underline-offset: 5px;
+  transition: text-underline-offset 160ms;
+
+  &:hover {
+    text-underline-offset: 8px;
+  }
+}
+
+/* each stroke counts something, so they are drawn, never tiled as decoration */
+@utility mk-strokes {
+  display: block;
+  width: 100%;
+  fill: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mk-wingbeat {
+    animation: mk-wingbeat 90ms steps(2, jump-none) infinite alternate;
+  }
+
+  .mk-answer {
+    animation: mk-answer 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+
+@keyframes mk-wingbeat {
+  from {
+    transform: rotate(-7deg);
+  }
+  to {
+    transform: rotate(9deg);
+  }
+}
+
+@keyframes mk-answer {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}

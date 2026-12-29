@@ -306,6 +306,6 @@
       <text x="1004" y="42" class="val-sub">8.50 MB</text>
     </g>
 
-    <text x="0" y="108" class="foot">Blood 0.0.25 · December 2026 · Logging &amp; DB off everywhere · Moskito defaults to 16 worker threads for blocking queries; workers: 0 runs inline on the I/O thread. Full methodology in docs/BENCHMARKS.md.</text>
+    <text x="0" y="108" class="foot">Blood 0.0.25 · December 2026 · Logging &amp; DB off everywhere · Moskito defaults to 16 worker threads for blocking queries; workers: 0 runs inline on the I/O thread. Full methodology in the Benchmarks docs.</text>
   </g>
 </svg>

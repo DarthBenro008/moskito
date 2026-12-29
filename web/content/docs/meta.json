@@ -1,0 +1,12 @@
+{
+  "pages": [
+    "---Start---",
+    "index",
+    "quickstart",
+    "guides",
+    "cli",
+    "---Performance & AI---",
+    "benchmarks",
+    "ai-first"
+  ]
+}

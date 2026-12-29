@@ -1,0 +1,40 @@
+---
+title: "Introduction"
+description: "Build a typed HTTP API in Blood with Moskito, SQLite or PostgreSQL, reviewed migrations, generated tests and a native server."
+---
+
+Moskito is a backend framework for [Blood](https://github.com/anomalyco/blood). Describe the fields of a resource and the CLI writes the table, migration, HTTP routes and tests. You own the resulting Blood code. A native build bundles the application and its database commands in one executable.
+
+<Callout type="warn">
+Moskito is alpha and its API will change. Blood 0.0.25 is pre-alpha. Its TLS and cryptography are unaudited, and Moskito's native server has no TLS. Use a trusted TLS-terminating proxy for experiments and keep irreplaceable data out of the app.
+</Callout>
+
+## Where to start
+
+<Cards>
+  <Card title="Quickstart" href="/docs/quickstart">Create a blog and send the first request.</Card>
+  <Card title="HTTP engine" href="/docs/guides/http-engine">Choose threads, set limits and stream events.</Card>
+  <Card title="Database and migrations" href="/docs/guides/database-and-migrations">Preview SQL and review risks before applying changes.</Card>
+  <Card title="Cloudflare Workers" href="/docs/guides/cloudflare-workers">Run the same services in WebAssembly.</Card>
+  <Card title="CLI reference" href="/docs/cli">Find commands, JSON schemas and exit codes.</Card>
+  <Card title="Benchmarks" href="/docs/benchmarks">Compare throughput, latency and binary sizes.</Card>
+</Cards>
+
+## From a declaration to a response
+
+1. A Blood service declares a method, path, input, output and possible failures. `@derive(http.Api)` builds the HTTP app and its [contract](/docs/guides/routes-and-contracts).
+2. A layer implements that service. Blood checks declared dependencies and failures. Swap the database or caller provider without rewriting the route.
+3. `moskito.serve` compiles the router and accepts requests. A generated project wraps handlers with request IDs, JSON logging and security headers. The default worker pool lets a handler wait on SQL while other requests run.
+4. The CLI reads the same contracts to [explain a route](/docs/cli/workflow), export OpenAPI and flag client-breaking changes. [Coding agents](/docs/ai-first) can use these commands without a model key.
+
+## Package map
+
+| Package | Responsibility |
+| --- | --- |
+| `moskito` | Typed serving, `StrictParams`, effects and the raw `moskito.net.*` HTTP/1.1 engine |
+| [`moskito.web`](/docs/guides/web-and-auth) | Request context, headers, CORS, logs and optional authentication |
+| [`moskito.db`](/docs/guides/database-and-migrations) | Migration planning, drift checks and isolated tests over Blood SQL |
+| [`moskito.work`](/docs/guides/background-work) | Bounded in-memory worker pools and typed replies |
+| [`moskito.cloudflare`](/docs/guides/cloudflare-workers) | Worker host bindings, HTTP adapter and Durable Object SQLite |
+
+Install only the packages you use. The native engine ships inside `moskito`. New projects keep a source snapshot in `vendor/` until releases are available.

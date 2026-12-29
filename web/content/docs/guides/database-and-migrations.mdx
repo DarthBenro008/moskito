@@ -1,0 +1,104 @@
+---
+title: "Database and migrations"
+description: "Use bound SQL, transactions and rollback fixtures in Blood. Plan SQLite and PostgreSQL migrations, check drift and approve risky changes."
+---
+
+`moskito.db` works over Blood's `sql.Db`. The app chooses a driver. The migration package links none itself.
+
+| Project | Connection | Test setup |
+| --- | --- | --- |
+| `moskito new blog --db sqlite` | `DATABASE_PATH`, defaults to a file named after the project | Empty SQLite database |
+| `moskito new blog --db postgres` | `DATABASE_URL` | Disposable `TEST_DATABASE_URL` ending in `_test` |
+
+The [posts example](https://github.com/DarthBenro008/moskito/blob/main/examples/posts/main.blood) supports both drivers in one binary. It opens `sql.pg.Pool.open_url(url.expose())` when configured and defers `pool.close()`. Otherwise it opens `posts.db`.
+
+## Bind values and handle failures
+
+Generated handlers bind `$id` as a SQL value. Keep row types separate from JSON outputs to control what clients see.
+
+```blood
+let found = stored(try sql"SELECT id, title, body, published FROM posts WHERE id = $id".query_opt<Posts.Row>())?
+let .Some(row) = found else { fail std.NotFound {} }
+row.public()
+```
+
+The generated `stored(...)` helper in `app/database.blood` unwraps successful results. It maps unique, foreign key and constraint errors to 409, connection, busy and timeout errors to 503, and other errors to 500. Non-conflict failures log the cause with the request ID.
+
+## Commit dependent writes together
+
+The standalone [posts layer](https://github.com/DarthBenro008/moskito/blob/main/examples/posts/posts.blood) uses its own failure type. A second insert reserves the title. If it violates uniqueness, `sql.tx_write` rolls back the new post too.
+
+```blood
+fn create(post: Post.Draft) -> Post fails { Failure } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> Post {
+            let row = tx.returning_one<Row>(sql"INSERT INTO posts(title, body, published) VALUES(${post.title}, ${post.body}, ${post.published}) RETURNING id, title, body, published")?
+            let _ = tx.exec(sql"INSERT INTO titles(title, post_id) VALUES(${post.title}, ${row.id})")?
+            row.public()
+        })?
+    } catch {
+        sql.Error.UniqueViolation => fail Failure.TitleTaken,
+        _ => fail Failure.Database,
+    }
+}
+```
+
+## Separate serving from schema changes
+
+The example checks migration history before starting native HTTP.
+
+```blood
+moskito.db.ensure_current(migrations(sql.Db.dialect()))?
+```
+
+This read-only check reports pending or modified migrations. The server refuses startup until the problem is resolved. `moskito dev` runs migrations separately before serving. Direct `moskito.db.migrate(migrations)?` applies pending changes without review, so reserve it for disposable databases and tests. [Cloudflare Workers](/docs/guides/cloudflare-workers) have a separate automatic migration policy.
+
+## Plan and apply
+
+Run from the workspace. The CLI forwards these commands to the app, so a deployed binary also accepts `db plan` and `db migrate`.
+
+```sh
+moskito db schema
+moskito db diff
+moskito db plan
+moskito db migrate --dry-run
+```
+
+`schema` shows the live database. `diff` checks drift and exits 1 on differences. `plan` and `migrate --dry-run` show the target, pending SQL, effects and risk. Review the actual target before applying.
+
+| Risk | Example or meaning | Approval |
+| --- | --- | --- |
+| `safe` | Understood and harmless | No |
+| `caution` | Could block or fail on existing rows | No |
+| `unknown` | Unrecognized SQL, such as a trigger, or uncertain starting state | Yes |
+| `destructive` | Could lose data or a name used by running code | Yes |
+
+Any `DELETE` and any `UPDATE` that can overwrite a value count as destructive even with `WHERE`. Filling nulls is different. Risk classification does not account for triggers already installed.
+
+Use `moskito db migrate` for an ordinary plan. For a reviewed plan requiring approval, substitute its actual hash.
+
+```sh
+moskito db migrate --approve <hash>
+```
+
+The hash covers the target, server, history, SQL, live schema differences and risks. A changed plan needs a new review. Use an absolute SQLite path to distinguish copies. Never edit an applied migration to resolve a mismatch. Check the history and add a new version for the intended change.
+
+## Understand what planning can prove
+
+- SQLite uses a separate empty scratch database. Using a new temporary file avoids the roughly 2 MB overhead of compiling the SQLite engine again for `sql.sqlite.Memory`.
+- PostgreSQL uses a temporary schema in a rolled-back transaction and needs `CREATE` on the database. It skips schema-qualified and unknown SQL that could reach live tables.
+- Empty scratch tables cannot reveal duplicate values under a new unique index. All pending migrations share a transaction when applied. A failure rolls them back together. A lost connection during commit leaves the outcome uncertain. Recheck `db plan` before retrying.
+
+Drift checks cover edited migrations, unknown or late versions and detectable manual schema changes. They omit views, triggers, functions, enum values, `CHECK` constraints and other PostgreSQL schemas.
+
+## Isolate tests
+
+Generated `Posts.fixture` calls produce distinct valid values and create referenced rows. `moskito.db.Sequence` makes factory sequences repeatable. Wrap test work in `TestDb` to migrate a clean schema and always roll back.
+
+```blood
+provide { sql.pg.Pooled(pool) } {
+    provide { moskito.db.TestDb(migrations) } { /* test assertions */ }
+}
+```
+
+`TestDb` refuses populated SQLite schemas and PostgreSQL names without the `_test` suffix. `moskito test` skips PostgreSQL tests when `TEST_DATABASE_URL` is missing. Check that skip message before counting database coverage.

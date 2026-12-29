@@ -1,0 +1,117 @@
+---
+title: "Web and authentication"
+description: "Configure CORS, security headers, request IDs, JSON logs and default-deny bearer authentication with moskito.web in Blood."
+---
+
+Generated apps install `moskito.web.Stack` for request context and response headers. Add `moskito.web.Guard` when routes need authentication. The [auth example](https://github.com/DarthBenro008/moskito/blob/main/examples/auth/main.blood) reads `MEMBER_TOKEN` and `ADMIN_TOKEN` into `std.Redacted<str>` settings.
+
+## Order the layers
+
+With the host and task pool already provided, install the typed app, guard and outer stack in that order. This keeps CORS preflight outside authentication and records refused requests.
+
+```blood
+let contract = Api.Http.contract()
+provide {
+    moskito.web.Log.Stderr, moskito.web.Ids,
+    Auth.Tokens(settings.member.clone(), settings.admin.clone()),
+    Api.Live, Api.Http.App, moskito.web.Guard(contract, []), moskito.web.Stack(.{})
+} { moskito.serve(settings.port, .{})? }
+```
+
+If you use `moskito.StrictParams(contract)`, keep it inside `Stack` too.
+
+## Configure Options
+
+| `moskito.web.Options` field | Default | Effect |
+| --- | --- | --- |
+| `cors` | `http.CorsConfig {}` | Empty origin list disables CORS processing |
+| `headers` | `api_headers()` | Adds missing response headers |
+| `trust_request_id` | `true` | Preserves a valid incoming `X-Request-Id` |
+| `log_requests` | `true` | Writes one JSON line per handled request |
+
+For a browser client that sends an Authorization header, pass options like these to `Stack`.
+
+```blood
+moskito.web.Options {
+    cors: http.CorsConfig { allow_origins: ["https://a.example"], allow_headers: "Authorization" },
+    trust_request_id: false,
+}
+```
+
+The stack handles configured preflights and exposes `X-Request-Id` on allowed cross-origin responses. CORS controls browser access. Protected endpoints still need authentication.
+
+The stack supplies these default API headers.
+
+```http
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
+Referrer-Policy: no-referrer
+```
+
+Set a route-specific content security policy for HTML. Behind HTTPS, consider adding `Strict-Transport-Security` with `max-age=31536000`.
+
+## Protect new operations by default
+
+```blood
+@derive(http.Api)
+service Api {
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+
+    @http.get(path: "/me")
+    fn me() -> User fails { Denied }
+
+    @http.get(path: "/admin/report")
+    fn report() -> str fails { Denied }
+}
+
+layer Api.Live: Api needs { Auth } {
+    fn health() -> str { "ok" }
+    fn me() -> User fails { Denied } { Auth.user()? }
+    fn report() -> str fails { Denied } {
+        if !Auth.user()?.admin { fail Denied.Forbidden }
+        "all systems normal"
+    }
+}
+```
+
+Only `GET /health` is public. `Guard` also accepts explicit method and pattern pairs in its second argument. An entry missing from the contract fails startup with `http.RouteConflict`. An implicit HEAD inherits GET visibility unless the service declares HEAD separately.
+
+### Identify the caller once
+
+Implement `moskito.web.Auth` with `enter` and `leave`. This example also implements an application service named `Auth` whose `user()` method gives handlers the typed caller. `User` derives `std.Json` for storage in `Local`.
+
+```blood
+layer Auth.Tokens(member: std.Redacted<str>, admin: std.Redacted<str>): moskito.web.Auth, Auth {
+    let users: moskito.web.Local = moskito.web.Local.new()
+    defer moskito.web.Local.close(move users)
+
+    fn enter(req: view http.Request) -> bool {
+        let .Some(given) = req.bearer() else { return false }
+        // `eq_str` takes the same time wherever the first wrong byte is. Compare both every time.
+        let is_member = member.eq_str(given)
+        let is_admin = admin.eq_str(given)
+        if is_admin { users.enter(User { name: "root", admin: true }); true }
+        else if is_member { users.enter(User { name: "ada", admin: false }); true }
+        else { false }
+    }
+    fn leave() { users.leave() }
+    fn user() -> User fails { Denied } {
+        let .Some(u) = users.get<User>() else { fail Denied.Unknown }
+        u
+    }
+}
+```
+
+A failed `enter` returns 401 with `WWW-Authenticate: Bearer`. `leave` runs even after refusal so the next request cannot inherit a caller. A member who passes authentication but requests the admin report gets 403 through `Denied.Forbidden`.
+
+## Correlate logs and redact failures
+
+`Ids` implements `RequestId`. Valid incoming IDs contain 1–128 ASCII letters, digits, hyphens, underscores or dots. Otherwise the stack generates a UUIDv7. `moskito.web.request_id()` returns the current ID or an empty string outside the handler, including in a forked task.
+
+`Log.Stderr` writes whole JSON lines. Request records contain `time`, `level`, `request_id`, `method`, matched `route`, `path`, `status`, `bytes` and `duration_us`. The path omits the query. Application code can add correlated entries with `moskito.web.log("info", "post saved")`.
+
+<Callout type="warn">
+For a 5xx response, the stack logs the original body as `detail` when request logging is enabled. The client receives `title`, `status` and `request_id` with any `Retry-After` preserved. Keep secrets in `std.Redacted` and out of error bodies, paths and log fields.
+</Callout>

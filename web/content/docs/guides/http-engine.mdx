@@ -1,0 +1,134 @@
+---
+title: "HTTP engine"
+description: "Configure moskito.serve for Linux, macOS and Windows, tune worker pools and stream server-sent events alongside typed Blood routes."
+---
+
+`moskito.serve(port, options)` compiles the provided `http.App` once, listens on HTTP/1.1 and returns after shutdown. With an existing `Hello` service and implementation, the entry point can use the defaults.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, Hello.Live, Hello.Http.App } {
+    moskito.serve(8080, .{})?
+}
+```
+
+Provide layers whose state is safe to share across workers. Compilation rejects incompatible state. Handle `http.RouteConflict` and `std.sys.IoError` at startup. Terminate TLS at a trusted proxy.
+
+## ServeOptions
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `addr` | `std.sys.IpAddr` | `.V4(std.sys.Ipv4Addr.LOCALHOST)` | Bind to 127.0.0.1 |
+| `workers` | `u64` | 16 | Handler threads, or 0 for inline execution |
+| `io_threads` | `u64` | 1 | Socket threads, must be positive |
+| `queue` | `u64` | 1024 | Requests waiting for workers |
+| `connections` | `u64` | 16384 | Shared connection ceiling, must be positive |
+| `limits` | `moskito.net.Limits` | `moskito.net.Limits {}` | Head, target and decoded body budgets |
+| `idle_ms` | `u32` | 30000 | Idle connection lifetime |
+| `read_ms` | `u32` | 10000 | Deadline for the head and maximum pause during body reads |
+| `write_ms` | `u32` | 60000 | Maximum pause while sending a response |
+| `drain_ms` | `u64` | 5000 | Grace period for open requests after a stop signal |
+
+Set `addr: .V4(std.sys.Ipv4Addr.UNSPECIFIED)` to listen on all IPv4 interfaces. Check firewall rules before exposing the port.
+
+### Choose a worker count
+
+Keep workers for SQL, file reads and calls to other services. Each connection can have one request on a worker at a time, preserving pipeline order. A full queue returns 503 with `Retry-After: 1`. A disconnected client's queued request can still run.
+
+Use `moskito.serve(8080, .{ workers: 0 })?` only if every handler can finish without waiting. Blocking one I/O thread stalls all its connections. This is the inline configuration in the [benchmarks](/docs/benchmarks).
+
+### Bound memory and shutdown time
+
+The defaults allow a 16 KiB request head, 8 KiB target and 1 MiB decoded body. Chunk metadata gets a separate head-sized budget. A typed route's `max_body` replaces the body limit in either direction. Ordinary requests and responses must fit in memory.
+
+Clients over the connection cap get 503. With 64 refusals still being written, further connections close immediately. Check `ulimit -n` if accepts stall. Timers run roughly every 50 ms.
+
+On SIGINT or SIGTERM the server refuses new clients, closes idle sockets and lets active requests drain. After `drain_ms`, it closes their connections but still waits for running handlers. Bound external waits so deferred cleanup can run.
+
+## Native backends
+
+| OS | Backend | Operational detail |
+| --- | --- | --- |
+| Linux 5.15+ | `io_uring` only | Each I/O thread has a listener using `SO_REUSEPORT`. Multishot receive uses 128 ring buffers. |
+| macOS | `kqueue` | The first thread accepts connections and distributes them. |
+| Windows | `WSAPoll` via `std.sys.Poll` | Cross-compiled only. No Windows runtime or benchmark results yet. |
+
+<Callout type="warn">
+If a Linux container fails with `EPERM` at `io_uring_setup`, check its seccomp profile. The engine needs `io_uring_setup`, `io_uring_enter` and `io_uring_register`. There is no fallback backend.
+</Callout>
+
+## Serve a raw handler
+
+The `moskito.net` namespace ships in the core package. Its lower-level `Options` uses `threads` for I/O and defaults to inline handlers.
+
+```blood
+layer Hello: moskito.net.Handler {
+    fn handle(_method: [u8], target: [u8], _head: [u8], _body: [u8]) -> moskito.net.Response {
+        if std.bytes.eq(target, "/") { moskito.net.Response { body: .Text("Hello, World!") } }
+        else { moskito.net.Response { status: 404 } }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Hello } {
+        moskito.net.serve(std.sys.SocketAddr.localhost(9204), moskito.net.Options { threads: 2 })?
+    }
+}
+```
+
+The handler borrows the method, target including query, original head and decoded body until it returns. The response owns its text or bytes. Use `content_type` and `headers` for application fields. The writer manages dates, connections, length and framing.
+
+## Stream beside typed routes
+
+Typed handlers buffer their replies. The [live example](https://github.com/DarthBenro008/moskito/blob/main/examples/live/main.blood) compiles `let router = http.compile_app()?` inside the provided feed app. It installs this handler around that router. Only `GET /events` streams. `POST /messages` still goes through `moskito.handle`.
+
+```blood
+layer Streams(router: http.Router, events: std.sync.Sink<Event>): moskito.net.Handler needs { http.App } {
+    fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
+        moskito.handle(router, method, target, head, body)
+    }
+    fn streams(method: [u8], target: [u8], _head: [u8]) -> bool {
+        std.bytes.eq(method, "GET") && std.bytes.eq(target, "/events")
+    }
+    fn stream(_method: [u8], _target: [u8], _head: [u8], move io: moskito.net.Exchange) {
+        // Hand the stream to the hub and free this worker.
+        if events.try_send(.Join { io }) is .Err(back) {
+            match move back { .Full { item } | .Closed { item } => discard(move item) }
+        }
+    }
+}
+
+fn discard(move event: Event) {
+    match move event { .Join { io } => io.cancel(), .Say { .. } => () }
+}
+```
+
+`streams` runs on the I/O thread and must return immediately. A worker starts `stream` as soon as the head arrives. Enable workers, as the example does with `moskito.net.serve(addr, .{ workers: 4, drain_ms: 500 })?`. Streaming bypasses `Limits.body`, so count bytes yourself for upload quotas.
+
+### Use an Exchange
+
+- `read(mut piece)` appends body data and returns false at the end. Clear the buffer between pieces.
+- `start(response, length)` sends headers and an optional first piece. Omit the length for chunked transfer.
+- `write(data)` waits for room. `try_write(data)` returns false under backpressure. Each direction queues at most four pieces.
+- `finish()` completes a stream, `reply(response)` sends one whole reply and `cancel()` closes an incomplete connection. Handle `Gone` when a peer leaves or the server stops.
+
+### Fan out server-sent events
+
+The worker transfers ownership to a hub through a bounded channel and returns. The hub starts each subscriber with a comment.
+
+```blood
+io.start(moskito.net.Response { content_type: "text/event-stream", body: .Text(": connected\n\n") }) ?? ()
+```
+
+The hub formats messages with `http.sse_event(mut out, "", "", text)`. It retains only subscribers that accept the next piece.
+
+```blood
+for io in move subscribers {
+    if io.try_write(out.view_of()) ?? false { kept.push_linear(move io) } else { io.cancel() }
+}
+```
+
+After 15 seconds without an event, a comment heartbeat reveals disconnected clients on the next write. The hub runs inside [moskito.work](/docs/guides/background-work) so stop signals reach the server. With the example running, open `curl -N http://127.0.0.1:8080/events` and publish from another terminal.
+
+```sh
+curl -H 'Content-Type: application/json' -d '{"text":"hello"}' http://127.0.0.1:8080/messages
+```

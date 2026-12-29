@@ -1,0 +1,5 @@
+{
+  "title": "Moskito CLI",
+  "defaultOpen": true,
+  "pages": ["index", "scaffolding", "workflow"]
+}

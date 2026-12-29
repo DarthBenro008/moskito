@@ -1,0 +1,64 @@
+---
+title: "CLI reference"
+description: "Look up Moskito commands, machine-readable JSON fields, exit statuses, workspace discovery and compiler cache locations."
+---
+
+Run `moskito help` for the installed command list. See the [quickstart](/docs/quickstart) to install the CLI.
+
+## Command map
+
+| Command | Purpose |
+| --- | --- |
+| `new` | Create a Blood workspace and vendor its dependencies |
+| `generate resource` | Write a table, CRUD routes, migration and tests |
+| `generate field` | Extend a resource and migrate existing rows |
+| `generate cloudflare` | Add a Worker entry point |
+| `upgrade` | Replace framework sources in `vendor/` |
+| `dev` | Build, migrate, serve and reload |
+| `call` | Send one or more HTTP requests |
+| `inspect`, `routes`, `explain` | Discover contracts and locate implementations |
+| `openapi`, `api diff` | Export OpenAPI 3.1 and compare versions |
+| `review` | Check a patch for API and migration risks |
+| `db` | Run the app's schema, drift, plan and migration commands |
+| `check`, `test` | Check, lint, compare contracts and run tests |
+| `doctor` | Diagnose installation and project problems |
+
+See [scaffolding](/docs/cli/scaffolding) for commands that write source files and [development workflow](/docs/cli/workflow) for running and checking an app.
+
+## JSON output
+
+Use `--json` for automation. `dev` prints text. Parse the one object on stdout and branch on `schema_version`, `ok` and `code`. Treat `message` as diagnostic text.
+
+| Commands | Schema | Additional fields |
+| --- | --- | --- |
+| `new`, `generate`, `upgrade` | 1 | `dry_run`, `create` (paths), `edits` (descriptions) |
+| `inspect` and other standard workflow replies | 2 | `data` specific to the command |
+| `db` | App's own version | App's `data` and migration codes |
+
+Inspection can report `compile`, `not_found`, `refused`, `unsupported`, `usage`, `io` or `internal`. Request failures include `not_started`, `no_answer`, `http_error`, `timeout` and `stopped`. For a plain OpenAPI document, redirect `moskito openapi` without `--json`.
+
+## Exit statuses
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Refusal or failure, including a breaking API change |
+| 2 | Invalid usage |
+
+`db` forwards the app's status. Without `--json`, `test` forwards Blood's status. For a batch of requests, success means every request received an answer. Check each HTTP status separately.
+
+## Project discovery and cache
+
+Run generators at the workspace root. Inspection searches upward for the nearest `workspace.blood`. Without one, the current directory must contain `package.blood`.
+
+Inspection compiles a private source copy with extra derives. The first run builds the project, unchanged runs reuse results and edits trigger incremental builds. The first matching cache location wins.
+
+1. `$MOSKITO_CACHE/inspect`
+2. `$XDG_CACHE_HOME/moskito/inspect`
+3. `$HOME/.cache/moskito/inspect`
+
+Builds stay outside the project. Remove the inspection cache to reclaim space and expect a full compile next time.
+
+<Callout type="warn">
+Inspect only trusted projects. The CLI runs compile-time derives and calls application `http.Status` implementations, even though it opens no database or listener and invokes no request handler.
+</Callout>

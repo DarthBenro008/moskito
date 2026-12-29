@@ -1,0 +1,311 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-label="Moskito HTTP engine benchmarks on Linux io_uring and macOS kqueue">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .border { fill: none; stroke: #e5e7eb; stroke-width: 1.5; }
+      .title { font: 700 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #111827; }
+      .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6b7280; }
+      .panel-title { font: 700 14.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #111827; }
+      .panel-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6b7280; }
+      .label { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #374151; }
+      .label-hi { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #111827; }
+      .val { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #374151; }
+      .val-hi { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #c2410c; }
+      .val-sub { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6b7280; }
+      .track { fill: #f3f4f6; }
+      .bar-moskito { fill: #ea580c; }
+      .bar-moskito-1k { fill: #fb923c; }
+      .bar-worker { fill: #1f2937; }
+      .bar-worker-1k { fill: #6b7280; }
+      .bar-blood { fill: #0d9488; }
+      .bar-blood-1k { fill: #5eead4; }
+      .bar-other { fill: #64748b; }
+      .bar-other-1k { fill: #cbd5e1; }
+      .divider { stroke: #e5e7eb; stroke-width: 1; }
+      .pill { fill: #fff7ed; stroke: #fed7aa; stroke-width: 1; }
+      .pill-neutral { fill: #f9fafb; stroke: #e5e7eb; stroke-width: 1; }
+      .pill-k { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9a3412; }
+      .pill-kn { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #374151; }
+      .pill-v { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #ea580c; }
+      .pill-vn { font: 600 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #111827; }
+      .foot { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6b7280; }
+    </style>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="618.5" rx="14" class="bg"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="618.5" rx="14" class="border"/>
+
+  <!-- Header -->
+  <rect x="28" y="24" width="6" height="36" rx="3" fill="#ea580c"/>
+  <text x="44" y="42" class="title">Moskito HTTP Engine Benchmarks</text>
+  <text x="44" y="60" class="subtitle">Typed JSON route GET /posts/{id} · single server core (GOMAXPROCS=1 for Go) · median of 5 interleaved rounds · higher is better</text>
+
+  <!-- Legend -->
+  <g transform="translate(730, 32)">
+    <rect x="0" y="0" width="12" height="8" rx="2" class="bar-moskito"/>
+    <text x="17" y="8" class="panel-sub">64 conns</text>
+    <rect x="78" y="0" width="12" height="8" rx="2" class="bar-moskito-1k"/>
+    <text x="95" y="8" class="panel-sub">1,000 conns</text>
+    <rect x="176" y="0" width="12" height="8" rx="2" class="bar-blood"/>
+    <text x="193" y="8" class="panel-sub">Blood http.serve</text>
+    <rect x="296" y="0" width="12" height="8" rx="2" class="bar-worker"/>
+    <text x="313" y="8" class="panel-sub">16 workers</text>
+  </g>
+
+  <line x1="28" y1="78" x2="1092" y2="78" class="divider"/>
+
+  <!-- LEFT PANEL: Linux io_uring -->
+  <g transform="translate(28, 96)">
+    <text x="0" y="14" class="panel-title">Linux 6.12 · io_uring</text>
+    <text x="0" y="30" class="panel-sub">AMD EPYC 9355P (4-core VM) · server on core 0, wrk on cores 1–2</text>
+
+    <!-- Max = 263,062 -> scale bar width = 260px -->
+    <!-- Row 1: Moskito inline (263,062 / 201,491) -->
+    <g transform="translate(0, 48)">
+      <text x="0" y="12" class="label-hi">Moskito (workers: 0)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="260.0" height="10" rx="3" class="bar-moskito"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="199.1" height="8" rx="2" class="bar-moskito-1k"/>
+      <text x="418" y="10" class="val-hi">263k</text>
+      <text x="458" y="10" class="val-sub">/ 201k</text>
+    </g>
+
+    <!-- Row 2: Blood http.serve (216,680 / 170,921) -->
+    <g transform="translate(0, 82)">
+      <text x="0" y="12" class="label">Blood http.serve</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="214.2" height="10" rx="3" class="bar-blood"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="168.9" height="8" rx="2" class="bar-blood-1k"/>
+      <text x="418" y="10" class="val">217k</text>
+      <text x="458" y="10" class="val-sub">/ 171k</text>
+    </g>
+
+    <!-- Row 3: Rust axum (153,316 / 95,107) -->
+    <g transform="translate(0, 116)">
+      <text x="0" y="12" class="label">Rust axum 0.8</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="151.5" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="94.0" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">153k</text>
+      <text x="458" y="10" class="val-sub">/ 95k</text>
+    </g>
+
+    <!-- Row 4: Bun (139,714 / 120,658) -->
+    <g transform="translate(0, 150)">
+      <text x="0" y="12" class="label">Bun 1.4</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="138.1" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="119.3" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">140k</text>
+      <text x="458" y="10" class="val-sub">/ 121k</text>
+    </g>
+
+    <!-- Row 5: Go Fiber fasthttp (127,118 / 83,984) -->
+    <g transform="translate(0, 184)">
+      <text x="0" y="12" class="label">Go Fiber (fasthttp)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="125.6" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="83.0" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">127k</text>
+      <text x="458" y="10" class="val-sub">/ 84k</text>
+    </g>
+
+    <!-- Row 6: Moskito 16 workers (107,440 / 100,387) -->
+    <g transform="translate(0, 218)">
+      <text x="0" y="12" class="label-hi">Moskito (16 workers)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="106.2" height="10" rx="3" class="bar-worker"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="99.2" height="8" rx="2" class="bar-worker-1k"/>
+      <text x="418" y="10" class="val">107k</text>
+      <text x="458" y="10" class="val-sub">/ 100k</text>
+    </g>
+
+    <!-- Row 7: Fastify (85,936 / 56,957) -->
+    <g transform="translate(0, 252)">
+      <text x="0" y="12" class="label">Fastify 5 (Node 26)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="84.9" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="56.3" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">86k</text>
+      <text x="458" y="10" class="val-sub">/ 57k</text>
+    </g>
+
+    <!-- Row 8: Go net/http (83,043 / 47,176) -->
+    <g transform="translate(0, 286)">
+      <text x="0" y="12" class="label">Go 1.24 net/http</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="82.1" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="46.6" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">83k</text>
+      <text x="458" y="10" class="val-sub">/ 47k</text>
+    </g>
+
+    <!-- Row 9: Express (40,016 / 29,417) -->
+    <g transform="translate(0, 320)">
+      <text x="0" y="12" class="label">Express 5 (Node 26)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="39.5" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="29.1" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">40k</text>
+      <text x="458" y="10" class="val-sub">/ 29k</text>
+    </g>
+  </g>
+
+  <line x1="560" y1="96" x2="560" y2="442" class="divider"/>
+
+  <!-- RIGHT PANEL: macOS kqueue -->
+  <g transform="translate(588, 96)">
+    <text x="0" y="14" class="panel-title">macOS · kqueue</text>
+    <text x="0" y="30" class="panel-sub">Apple M5 Pro · loopback alongside desktop load</text>
+
+    <!-- Max = 195,417 -> scale bar width = 260px -->
+    <!-- Row 1: Moskito inline (195,417 / 178,820) -->
+    <g transform="translate(0, 48)">
+      <text x="0" y="12" class="label-hi">Moskito (workers: 0)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="260.0" height="10" rx="3" class="bar-moskito"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="237.9" height="8" rx="2" class="bar-moskito-1k"/>
+      <text x="418" y="10" class="val-hi">195k</text>
+      <text x="458" y="10" class="val-sub">/ 179k</text>
+    </g>
+
+    <!-- Row 2: Blood http.serve (191,173 / 168,846) -->
+    <g transform="translate(0, 82)">
+      <text x="0" y="12" class="label">Blood http.serve</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="254.4" height="10" rx="3" class="bar-blood"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="224.6" height="8" rx="2" class="bar-blood-1k"/>
+      <text x="418" y="10" class="val">191k</text>
+      <text x="458" y="10" class="val-sub">/ 169k</text>
+    </g>
+
+    <!-- Row 3: Rust axum (165,024 / 137,964) -->
+    <g transform="translate(0, 116)">
+      <text x="0" y="12" class="label">Rust axum 0.8</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="219.6" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="183.6" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">165k</text>
+      <text x="458" y="10" class="val-sub">/ 138k</text>
+    </g>
+
+    <!-- Row 4: Bun (161,453 / 142,161) -->
+    <g transform="translate(0, 150)">
+      <text x="0" y="12" class="label">Bun 1.4</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="214.8" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="189.1" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">161k</text>
+      <text x="458" y="10" class="val-sub">/ 142k</text>
+    </g>
+
+    <!-- Row 5: Go Fiber fasthttp (161,212 / 135,434) -->
+    <g transform="translate(0, 184)">
+      <text x="0" y="12" class="label">Go Fiber (fasthttp)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="214.5" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="180.2" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">161k</text>
+      <text x="458" y="10" class="val-sub">/ 135k</text>
+    </g>
+
+    <!-- Row 6: Moskito 16 workers (129,589 / 110,103) -->
+    <g transform="translate(0, 218)">
+      <text x="0" y="12" class="label-hi">Moskito (16 workers)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="172.4" height="10" rx="3" class="bar-worker"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="146.5" height="8" rx="2" class="bar-worker-1k"/>
+      <text x="418" y="10" class="val">130k</text>
+      <text x="458" y="10" class="val-sub">/ 110k</text>
+    </g>
+
+    <!-- Row 7: Go net/http (114,512 / 93,813) -->
+    <g transform="translate(0, 252)">
+      <text x="0" y="12" class="label">Go net/http</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="152.3" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="124.8" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">115k</text>
+      <text x="458" y="10" class="val-sub">/ 94k</text>
+    </g>
+
+    <!-- Row 8: Fastify (99,667 / 66,179) -->
+    <g transform="translate(0, 286)">
+      <text x="0" y="12" class="label">Fastify 5 (Node 26)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="132.6" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="88.0" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">100k</text>
+      <text x="458" y="10" class="val-sub">/ 66k</text>
+    </g>
+
+    <!-- Row 9: Express (67,017 / 58,476) -->
+    <g transform="translate(0, 320)">
+      <text x="0" y="12" class="label">Express 5 (Node 26)</text>
+      <rect x="150" y="0" width="260" height="10" rx="3" class="track"/>
+      <rect x="150" y="0" width="89.2" height="10" rx="3" class="bar-other"/>
+      <rect x="150" y="12" width="260" height="8" rx="2" class="track"/>
+      <rect x="150" y="12" width="77.8" height="8" rx="2" class="bar-other-1k"/>
+      <text x="418" y="10" class="val">67k</text>
+      <text x="458" y="10" class="val-sub">/ 58k</text>
+    </g>
+  </g>
+
+  <line x1="28" y1="458" x2="1092" y2="458" class="divider"/>
+
+  <!-- Bottom hardware counter & binary size strip -->
+  <g transform="translate(28, 474)">
+    <text x="0" y="12" class="panel-title">Linux Hardware Counters (user instructions / request, c=64 · lower is better) &amp; Release Binary Size</text>
+
+    <g transform="translate(0, 26)">
+      <rect x="0" y="0" width="166" height="58" rx="8" class="pill"/>
+      <text x="12" y="20" class="pill-k">Moskito</text>
+      <text x="12" y="42" class="pill-v">6,387 inst</text>
+      <text x="106" y="42" class="val-sub">1.03 MB</text>
+
+      <rect x="178" y="0" width="166" height="58" rx="8" class="pill-neutral"/>
+      <text x="190" y="20" class="pill-kn">Blood http.serve</text>
+      <text x="190" y="42" class="pill-vn">8,502 inst</text>
+      <text x="284" y="42" class="val-sub">+33%</text>
+
+      <rect x="356" y="0" width="166" height="58" rx="8" class="pill-neutral"/>
+      <text x="368" y="20" class="pill-kn">Rust axum 0.8</text>
+      <text x="368" y="42" class="pill-vn">12,880 inst</text>
+      <text x="466" y="42" class="val-sub">1.09 MB</text>
+
+      <rect x="534" y="0" width="166" height="58" rx="8" class="pill-neutral"/>
+      <text x="546" y="20" class="pill-kn">Bun 1.4</text>
+      <text x="546" y="42" class="pill-vn">13,209 inst</text>
+      <text x="644" y="42" class="val-sub">+107%</text>
+
+      <rect x="712" y="0" width="166" height="58" rx="8" class="pill-neutral"/>
+      <text x="724" y="20" class="pill-kn">Go Fiber (fasthttp)</text>
+      <text x="724" y="42" class="pill-vn">14,901 inst</text>
+      <text x="822" y="42" class="val-sub">9.73 MB</text>
+
+      <rect x="890" y="0" width="174" height="58" rx="8" class="pill-neutral"/>
+      <text x="902" y="20" class="pill-kn">Go 1.24 net/http</text>
+      <text x="902" y="42" class="pill-vn">44,871 inst</text>
+      <text x="1004" y="42" class="val-sub">8.50 MB</text>
+    </g>
+
+    <text x="0" y="108" class="foot">Blood 0.0.25 · December 2026 · Logging &amp; DB off everywhere · Moskito defaults to 16 worker threads for blocking queries; workers: 0 runs inline on the I/O thread. Full methodology in the Benchmarks docs.</text>
+  </g>
+</svg>

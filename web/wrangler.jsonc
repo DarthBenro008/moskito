@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "moskito-web",
+  "main": "@tanstack/react-start/server-entry",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [{ "pattern": "moskito.benro.dev", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "binding": "ASSETS",
+    // `/docs`, not `/docs/`, to match the canonical URLs
+    "html_handling": "drop-trailing-slash",
+    // these answer `Accept: text/markdown`, so `src/start.ts` picks the Markdown or the prerendered HTML
+    "run_worker_first": ["/", "/docs", "/docs/*"]
+  },
+  "observability": { "enabled": true }
+}

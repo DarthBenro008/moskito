@@ -95,7 +95,7 @@ One typed JSON route (`GET /posts/{id}`), each server on one CPU core (`GOMAXPRO
 
 Linux runs on a shared 4-core VM (AMD EPYC 9355P, Linux 6.12); macOS runs on an Apple M5 Pro alongside desktop workloads (December 2026). Logging and databases are off everywhere — in a real app your queries will cost more than any of these servers. By default `moskito.serve` runs handlers on 16 worker threads so a slow query never stalls other clients; pass `.{ workers: 0 }` when handlers never block.
 
-Run it yourself with [`bench/run.sh`](bench/run.sh). Full methodology, hardware counters, `io_uring` vs `epoll` study, worker comparisons, and binary sizes are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Run it yourself with [`bench/run.sh`](bench/run.sh). Full methodology, hardware counters, `io_uring` vs `epoll` study, worker comparisons, and binary sizes are in [the benchmarks docs](web/content/docs/benchmarks.mdx).
 
 ## What a route looks like
 
@@ -197,14 +197,23 @@ For new code, and for new features in an app that already exists, yes. For fixin
 
 Median tokens, cached input included. Our goal for changes to an existing app is 25% fewer: features meet it, fixes and reviews do not. In a first round Moskito cost more than plain Blood on the last three tasks. We read what the agents did, added `generate field`, `review` and `call --fresh` for exactly that work, and measured those tasks again, so expect them to flatter us. No command was made for the second task. The first row is from the first round. Five runs show large differences, not small ones. [Method, raw results and what went wrong](evals/README.md).
 
-## Limits and what's next
+## What's next
 
-- **Works today:** the workflow above, on SQLite and PostgreSQL. The server has been run on Linux and macOS, not on Windows.
-- **No releases yet:** `moskito new` copies the framework into `vendor/` in your project, and `moskito upgrade` replaces that copy.
-- **The server** has no TLS, so put a proxy in front of it. Typed routes cannot stream, but a [handler beside them](examples/live/main.blood) can.
-- **Background jobs** live in memory. They are lost if the process dies.
-- **Cloudflare Workers:** no PostgreSQL, threads or background work. Migrations run by themselves there, destructive ones included, so review them before you deploy.
-- **Next:** sessions, rate limiting, caching, durable queues and scheduled tasks. See the [product requirements](docs/PRD.md).
+| Area | Planned |
+| --- | --- |
+| Auth & sessions | Sessions, OAuth helpers, and role guards |
+| Traffic & caching | Rate limiting and Redis / in-memory caching |
+| Background work | Durable queues, retries, and scheduled tasks |
+| Platform & security | Windows runtime CI & benchmarks, native TLS after Blood's crypto audit |
+| Agent tooling | Impact analysis (`moskito impact`) and request replay |
+
+### Current limits
+
+- **Alpha & no TLS:** Run behind a trusted TLS-terminating proxy until Blood's cryptography and TLS are audited.
+- **Platforms:** Linux (`io_uring`) and macOS (`kqueue`) are tested and benchmarked; Windows (`WSAPoll`) cross-compiles cleanly and awaits Windows CI.
+- **Distribution:** `moskito new` copies the framework into `vendor/` and `moskito upgrade` updates it in place.
+- **Background jobs:** In-memory only today (lost on process restart).
+- **Cloudflare Workers:** SQLite via Durable Objects only (no PostgreSQL or OS threads). Migrations run automatically on first request after deploy, so review plans with `db plan` first.
 
 ## Working on Moskito
 
@@ -235,10 +244,9 @@ The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@12
 
 ## Documentation
 
-- [Command reference](cli/README.md)
+- [Documentation (`moskito.benro.dev`)](https://moskito.benro.dev) ([source](web/content/docs/index.mdx)) — Fumadocs + TanStack Start with [`/llms.txt`](https://moskito.benro.dev/llms.txt), [`/llms-full.txt`](https://moskito.benro.dev/llms-full.txt), and per-page `.md` endpoints for coding agents
+- [Benchmarks](web/content/docs/benchmarks.mdx) · [CLI reference](cli/README.md) · [Examples](examples)
 - Packages: [moskito](packages/moskito/README.md), [web](packages/web/web.blood), [db](packages/db/README.md), [work](packages/work/README.md), [cloudflare](packages/cloudflare/README.md)
-- [Examples](examples)
-- Design & measurements: [benchmarks](docs/BENCHMARKS.md), [product requirements](docs/PRD.md), [feasibility findings](docs/feasibility.md)
 
 ## License
 

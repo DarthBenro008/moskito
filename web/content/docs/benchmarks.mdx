@@ -1,22 +1,29 @@
-# Moskito Benchmarks
-
-Comprehensive HTTP server benchmarks comparing Moskito's native engine (`io_uring` on Linux, `kqueue` on macOS) against Blood's built-in `http.serve`, Rust Axum, Bun, Go Fiber (`fasthttp`), Go `net/http`, Fastify, and Express.
-
-<img src="../assets/benchmarks.svg" width="100%" alt="Moskito HTTP engine benchmarks on Linux io_uring and macOS kqueue">
-
-## Methodology
-
-- **Workload:** One typed JSON endpoint, `GET /posts/{id}`, parsing an `i64` path parameter and serializing `{"id":N,"title":"Hello from the benchmark","published":true}`.
-- **No request caching:** Every request uses a different `X-Request-Id` header and rotates through 100,000 post IDs ([`bench/requests.lua`](../bench/requests.lua)), so no server can short-circuit repeated requests.
-- **Fair single-core cap:** On Linux, each server runs pinned to CPU 0 (`taskset -c 0`) while `wrk -t2` runs on CPUs 1–2. Go servers run with `GOMAXPROCS=1`; Rust Axum runs on `tokio::runtime` `current_thread`.
-- **Interleaved rounds:** Five interleaved 2-second rounds per server after a 1-second warmup (`ROUNDS=5 bench/run.sh`). All tables report medians; zero HTTP or socket errors occurred in the Linux shootout.
-- **What this measures (and doesn't):** Logging and databases are disabled everywhere to isolate HTTP parsing, routing, serialization, and socket I/O. In a real application, database queries dominate latency — which is why `moskito.serve` defaults to `workers: 16` so blocking queries never stall unrelated clients. Pass `.{ workers: 0 }` only when handlers never block.
-
+---
+title: "Benchmarks"
+description: "Compare Moskito HTTP throughput, p99 latency, CPU cost and release sizes on Linux io_uring and macOS kqueue across nine server configurations."
 ---
 
-## 1. Linux (`io_uring`, AMD EPYC 9355P, Linux 6.12)
+Inline Moskito served **263,062 requests/s on Linux** and **195,417 on macOS** at 64 connections. At 1,000 connections the corresponding medians were **201,491** and **178,820**. These December 2026 measurements isolate HTTP work. Use the **16-worker** rows when evaluating the default configuration.
 
-Blood `0.0.25`, Rust `1.100.1` (`axum 0.8`), Go `1.24.4` (`fiber v2.52.6` / `fasthttp v1.51.0` and `net/http`), Bun `1.4.5`, Node `26.15.0` (`fastify 5`, `express 5`).
+![Moskito HTTP engine benchmarks](/benchmarks.svg)
+
+## Workload and controls
+
+Each server parses an `i64` path parameter on `GET /posts/{id}` and serializes the same JSON shape.
+
+```json
+{"id":7,"title":"Hello from the benchmark","published":true}
+```
+
+The [request script](https://github.com/DarthBenro008/moskito/blob/main/bench/requests.lua) rotates through 100,000 IDs and changes `X-Request-Id` on every request. Logging and databases are disabled. A blocking query can dominate request time, so choose [inline execution](/docs/guides/http-engine) only for handlers that never wait.
+
+The main tables report medians of five interleaved two-second rounds after a one-second warmup. Higher requests per second is better. Lower p99 latency (the slowest 1% threshold) and CPU time per request are better.
+
+## Linux with io_uring
+
+The shared four-core AMD EPYC 9355P VM ran Linux 6.12. Each server was pinned to CPU 0 and `wrk -t2` to CPUs 1 and 2. Go used `GOMAXPROCS=1` and Axum used Tokio's `current_thread` runtime. No HTTP or socket errors occurred in this comparison.
+
+Versions were Blood 0.0.25, Rust 1.100.1 with Axum 0.8, Go 1.24.4 with Fiber 2.52.6 and fasthttp 1.51.0, Bun 1.4.5 and Node 26.15.0 with Fastify 5 and Express 5.
 
 | Server | Req/s (64 conns) | Req/s (1,000 conns) | Slowest 1% (1,000) | CPU/req (64) |
 | --- | ---: | ---: | ---: | ---: |
@@ -30,18 +37,11 @@ Blood `0.0.25`, Rust `1.100.1` (`axum 0.8`), Go `1.24.4` (`fiber v2.52.6` / `fas
 | Go 1.24 `net/http` | 83,043 | 47,176 | 31.2 ms | 12.1 µs |
 | Express 5 (Node 26) | 40,016 | 29,417 | 1,100.0 ms | 24.8 µs |
 
-At 64 / 1,000 connections, inline Moskito delivers:
-- **+21% / +18%** over Blood's built-in `http.serve`
-- **+72% / +112%** over Rust Axum 0.8
-- **+88% / +67%** over Bun 1.4
-- **2.07× / 2.40×** Go Fiber (`fasthttp`)
-- **3.17× / 4.27×** Go `net/http`
+Inline throughput exceeded Blood `http.serve` by 21% at 64 connections and 18% at 1,000. At 1,000 connections the default pool served 100,387 requests/s with a 14.9 ms p99.
 
-Even in its safe-by-default **16-worker** configuration, Moskito outpaces Rust Axum, Go Fiber, Go `net/http`, Fastify, and Express at 1,000 concurrent connections (`100,387 req/s`, `14.9 ms` p99).
+### Hardware counters
 
-### Hardware performance counters (`perf_event_open`)
-
-Shared VMs exhibit run-to-run throughput jitter; hardware instruction counts vary by ~1% and are the steadiest indicator of engine efficiency. Medians of five runs per configuration:
+These `perf_event_open` counters are medians of five runs per configuration. Instruction counts varied by about 1%, making them steadier than throughput on the shared VM. Total counts include kernel work.
 
 | Server | Conns | Total cycles/req | Total inst/req | User cycles/req | User inst/req |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -58,13 +58,11 @@ Shared VMs exhibit run-to-run throughput jitter; hardware instruction counts var
 | Go Fiber (`fasthttp`) | 1,000 | 51,334 | 35,016 | 19,035 | 15,215 |
 | Go 1.24 `net/http` | 1,000 | 84,492 | 71,411 | 46,297 | 51,251 |
 
-Moskito executes **25% fewer user instructions** than Blood `http.serve`, **50% fewer** than Rust Axum, **57% fewer** than Go Fiber, and **86% fewer** than Go `net/http`.
+At 64 connections, Moskito executed 6,387 user instructions per request, about 25% fewer than Blood `http.serve` and 50% fewer than Axum.
 
----
+## macOS with kqueue
 
-## 2. macOS (`kqueue`, Apple M5 Pro)
-
-Five interleaved 2-second rounds on loopback (`wrk -t2`), running alongside desktop workloads. Blood `0.0.25`, arm64.
+The Apple M5 Pro ran Blood 0.0.25 on arm64 with `wrk -t2` over loopback alongside desktop workloads. Compare servers within a table because hardware and scheduling differ across platforms.
 
 | Server | Req/s (64 conns) | Req/s (1,000 conns) | Slowest 1% (1,000) | CPU/req (64) |
 | --- | ---: | ---: | ---: | ---: |
@@ -78,13 +76,11 @@ Five interleaved 2-second rounds on loopback (`wrk -t2`), running alongside desk
 | Fastify 5 (Node 26) | 99,667 | 66,179 | 1,050.0 ms | 9.5 µs |
 | Express 5 (Node 26) | 67,017 | 58,476 | 1,040.0 ms | 14.4 µs |
 
-In quiet P-core rounds, Moskito `kqueue` reached **231,575 req/s** (`4.17 µs` CPU) at 64 connections and **216,439 req/s** (`5.52 ms` p99) at 1,000 connections.
+Separate quiet performance-core runs reached 231,575 requests/s at 64 connections and 216,439 at 1,000. The table retains the five-round medians.
 
----
+## Linux backend study
 
-## 3. Why Linux uses `io_uring` (vs `epoll`)
-
-Moskito ships one backend per OS: **`io_uring`** on Linux, **`kqueue`** on macOS, and **`WSAPoll`** on Windows. Before removing `epoll` on Linux, we benchmarked both backends head-to-head across every workload (three interleaved rounds each):
+Before retiring `epoll`, the project ran three interleaved rounds per workload. These measurements use a separate protocol from the nine-server comparison.
 
 | Workload | `io_uring` | `epoll` | Winner |
 | --- | ---: | ---: | --- |
@@ -99,15 +95,13 @@ Moskito ships one backend per OS: **`io_uring`** on Linux, **`kqueue`** on macOS
 | Idle memory / connection (4,000 idle) | 282.6 B/conn (5.4 MiB base RSS) | 281.6 B/conn (**3.2 MiB** base RSS) | `epoll` (-2.2 MiB base) |
 | Release binary size (`bench`) | **1,032,096 B** | 1,041,312 B | **`io_uring` (-9.2 KB)** |
 
-`io_uring` won throughput and CPU efficiency on every workload — most notably **32–34% less CPU** in the default 16-worker mode and **+27% inline throughput** (the margin that puts Moskito comfortably ahead of Blood's `http.serve`). Because `if std.os.linux()` lets Blood dead-code-eliminate `poll.blood` on Linux, shipping `io_uring`-only also shrank the Linux binary by **23.5 KB** vs keeping both backends.
+`io_uring` used 32–34% less CPU for fast handlers in the default worker pool. `epoll` had lower base RSS and better inline p99 at 1,000 and 4,000 connections. Compiling only `io_uring` saved 23.5 KB compared with retaining both backends.
 
-> **Container note:** Some restricted container seccomp profiles (such as older Docker defaults) block `io_uring_setup` with `EPERM`. Allow `io_uring_setup` / `io_uring_enter` / `io_uring_register` in your seccomp profile (Linux 5.15+).
+Linux now requires `io_uring` on Linux 5.15+ with seccomp allowing `io_uring_setup`, `io_uring_enter` and `io_uring_register`. macOS uses `kqueue`. Windows `WSAPoll` has only been cross-compiled.
 
----
+## Default workers and the retired server
 
-## 4. Default 16-worker mode vs retired server
-
-Comparing the new `moskito.serve` (`io_uring` + 16 workers) against the retired Blood `http.BoundServer` wrapper (server on CPUs 0–1, `wrk` on CPU 2, three rounds):
+This separate three-round study gave the server CPUs 0 and 1 and ran `wrk` on CPU 2. The retired server wrapped Blood `http.BoundServer`. The sleeping handler illustrates how waiting reduces throughput differences.
 
 | Workload | Conns | New `moskito.serve` | Retired server |
 | --- | ---: | ---: | ---: |
@@ -116,9 +110,9 @@ Comparing the new `moskito.serve` (`io_uring` + 16 workers) against the retired 
 | Sleeping 5 ms | 64 | 3,118 req/s, **21.4 ms p99**, **39.9 µs CPU** (64k inst) | 3,116 req/s, 21.8 ms p99, 67.9 µs CPU (86k inst) |
 | Sleeping 5 ms | 1,000 | 2,968 req/s, 325.5 ms p99, **57.6 µs CPU** (73k inst) | 3,011 req/s, 323.4 ms p99, 67.2 µs CPU (88k inst) |
 
----
+## Release binary sizes
 
-## 5. Binary sizes & Cloudflare Workers footprint
+The **1.03 MB** Linux benchmark binary includes both Moskito and Blood `http.serve`. The posts app includes SQLite and PostgreSQL. The Worker row measures only the Wasm artifact.
 
 | Binary / Artifact | Linux (`x86_64`) | macOS (`arm64`) |
 | --- | ---: | ---: |
@@ -130,15 +124,13 @@ Comparing the new `moskito.serve` (`io_uring` + 16 workers) against the retired 
 | `examples/posts` (full SQLite + PostgreSQL CRUD app) | 7,902,952 B | 7,137,688 B |
 | Cloudflare Worker (`moskito new --db sqlite` + CRUD, `wasm32`) | **353,448 B raw / 146,671 B gzipped** | (universal Wasm) |
 
----
+## Reproduce the main comparison
 
-## 6. How to reproduce
-
-Requirements: `blood` (`0.0.25`), `wrk`, `cargo`, `node`, `bun`, and `go` (`1.22+`).
+From a [Moskito checkout](https://github.com/DarthBenro008/moskito), install Blood 0.0.25, Clang, `wrk`, Cargo, Node.js with npm, Bun and Go 1.22 or later. Install Go before building to include both Go servers. Linux also needs `taskset` and access to CPUs 0–2.
 
 ```sh
 bench/run.sh build
 ROUNDS=5 bench/run.sh
 ```
 
-Low-level raw engine microbenchmarks (pipelining, 10,000 idle connections, SIMD head scanning, and buffer pool tuning) are kept in [`packages/moskito/BENCHMARK.md`](../packages/moskito/BENCHMARK.md).
+The [runner](https://github.com/DarthBenro008/moskito/blob/main/bench/run.sh) measures the current servers. Historical backend comparisons require older code. See the [engine microbenchmarks](https://github.com/DarthBenro008/moskito/blob/main/packages/moskito/BENCHMARK.md) for pipelining, idle connections and buffer tuning.

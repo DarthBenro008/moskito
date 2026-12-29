@@ -6,3 +6,7 @@
 dist/
 evals/results/latest/
 __pycache__/
+docs/PRD.md
+docs/feasibility.md
+PRD.md
+feasibility.md

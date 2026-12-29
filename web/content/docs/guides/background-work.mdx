@@ -1,0 +1,71 @@
+---
+title: "Background work"
+description: "Run typed in-memory job queues with moskito.work, handle overload, wait for replies with deadlines and drain accepted jobs on shutdown."
+---
+
+Use `moskito.work` when work can continue after an HTTP response or when a calculation needs a separate concurrency limit. It uses Blood's standard library. Provide `std.sys.Host` and `std.tasks.PoolTasks` at the entry point and grant `Process` and `Scheduler`.
+
+<Callout type="warn">
+The queue lives in memory. A process crash loses queued work, and a runtime trap kills the process. Use durable storage for work you must recover.
+</Callout>
+
+## Queue a job and return
+
+`run<T, R>(workers, capacity, handle, body)` creates a bounded FIFO of jobs of type `T`. Workers process jobs while `body` runs and the caller receives its result of type `R`. Both sizes must be positive.
+
+```blood
+fn start() -> bool needs { Store, std.tasks.Tasks, std.sys.Signals } {
+    moskito.work.run<u64, bool>(2, 64, |move id: u64| { Store.save(id) },
+        |q: std.sync.Sink<u64>| { q.try_send(7).is_ok() })
+}
+```
+
+With an existing `Store.save` service, two workers can process IDs with up to 64 more buffered. The Boolean tells the caller whether the queue accepted ID 7. It says nothing about whether saving succeeded.
+
+| `q.try_send(move job)` | What to do |
+| --- | --- |
+| `.Ok(())` | Acknowledge admission, for example with HTTP 202 |
+| `.Err(.Full { item })` | The queue returned the job. Reject overload with 503 or handle it explicitly. |
+| `.Err(.Closed { item })` | The queue returned the job because admission ended. |
+
+`q.send(move job)` waits for space. Avoid it if every worker could block sending to its own queue. Borrow the sink in a layer or release an owned `q.share()` handle when finished. Handle typed failures within each job and return unit.
+
+## Wait for a typed answer
+
+Use `Ask<T, R>` to pair a job with a reply channel. The handler must call `answer` or `drop_ask`. The timeout is in nanoseconds, so this example waits up to one second.
+
+```blood
+moskito.work.run<moskito.work.Ask<u64, u64>, ()>(2, 16,
+    |move job: moskito.work.Ask<u64, u64>| { moskito.work.answer(move job, |n: u64| { n * 2 }) },
+    |q: std.sync.Sink<moskito.work.Ask<u64, u64>>| {
+        assert moskito.work.ask<u64, u64>(q, 5, 1000000000) is .Ok(10)
+    })
+```
+
+`.Full` means the job never entered the queue. `.Closed` means shutdown or a dropped request. `.Timeout` ends the caller's wait while the job may still run. Late answers are ignored. Retrying a timed-out write could repeat its side effects.
+
+## Connect both patterns to HTTP
+
+The [jobs example](https://github.com/DarthBenro008/moskito/blob/main/examples/jobs/main.blood) uses a single email worker with 100 buffered jobs and two counting workers with 16 buffered jobs. `POST /emails` returns 202 on admission. `GET /primes/{limit}` waits up to two seconds. `Failure.Busy` maps to 503 and `Failure.TimedOut` to 504.
+
+```blood
+layer Jobs.Queued(emails: std.sync.Sink<Email>, counts: std.sync.Sink<moskito.work.Ask<u64, u64>>): Jobs {
+    fn send(email: Email) -> str fails { Failure } {
+        if emails.try_send(email.clone()).is_ok() { "queued" } else { fail Failure.Busy }
+    }
+
+    fn primes(limit: u64) -> Count fails { Failure } {
+        match moskito.work.ask<u64, u64>(counts, limit, 2000000000) {
+            .Ok(primes) => Count { limit, primes },
+            .Err(.Timeout) => fail Failure.TimedOut,
+            .Err(_) => fail Failure.Busy,
+        }
+    }
+}
+```
+
+## Drain on shutdown
+
+Run `moskito.serve` inside the queue body. `run` masks SIGINT and SIGTERM on worker threads so the server's calling thread receives the signal. Threads started independently before serving need their own signal handling.
+
+When the server returns or the body fails, `run` closes admission, drains accepted work and joins all workers before forwarding the result or failure. Bound external waits because a stuck handler delays shutdown. From the framework checkout, run `examples/jobs/smoke.sh` to exercise overload and SIGTERM.

@@ -65,7 +65,7 @@ Raw records: [40 runs](results/existing-app.jsonl). Tokens are totals, cached in
 | Review a risky change | plain | 200,631 | 171,475–397,764 | 11 | 121 s |
 | Review a risky change | moskito | 201,483 | 174,956–248,571 | 10 | 136 s |
 
-The goal in the [PRD](../docs/PRD.md) (25% fewer tokens on changes to an unfamiliar project) is met for the two features (61% and 50% fewer) and missed for fixing bugs (8% fewer) and reviewing (no difference). The ranges overlap in every row. An exact rank test gives p = 0.06 for each of the two features, 0.31 for the bugs and 0.84 for the review, so the last two show nothing.
+The target of 25% fewer tokens on changes to an unfamiliar project is met for the two features (61% and 50% fewer) and missed for fixing bugs (8% fewer) and reviewing (no difference). The ranges overlap in every row. An exact rank test gives p = 0.06 for each of the two features, 0.31 for the bugs and 0.84 for the review, so the last two show nothing.
 
 How to read this:
 
@@ -92,7 +92,7 @@ Raw records: [40 main runs](results/runs.jsonl), [10 repeated reviews](results/r
 | Review, before the repair | plain | 5/5 | 264,205 | 71,423–380,144 | 0 s |
 | Review, before the repair | moskito | 5/5 | 312,671 | 227,253–881,396 | 0 s |
 
-Moskito costs 88% fewer tokens for a new CRUD API, where every Moskito run was below every plain one. It costs more on the three tasks that work on an existing app, so the goal in the [PRD](../docs/PRD.md) (25% fewer on changes to an unfamiliar project) is missed. In those tasks agents often read the framework's source in `vendor/`, because the generated `AGENTS.md` did not say how to review a change.
+Moskito costs 88% fewer tokens for a new CRUD API, where every Moskito run was below every plain one. It costs more on the three tasks that work on an existing app, missing the 25% token-reduction target on changes to an unfamiliar project. In those tasks agents often read the framework's source in `vendor/`, because the generated `AGENTS.md` did not say how to review a change.
 
 What went wrong, so you can judge the numbers:
 
@@ -108,7 +108,7 @@ What went wrong, so you can judge the numbers:
 
 - **Small sample size (`n = 5`):** exact 95% binomial CIs are wide (`5/5` is `48–100%`, `4/5` is `28–99%`). Five runs per cell detect large systematic differences and clear cost shifts, not small completion-rate deltas.
 - **Arm-specific advantages:**
-  - `crud` requires HTTP `400` on malformed numeric path parameters (`/books/abc`), which Moskito provides via `moskito.StrictParams` while plain Blood must wrap `Root.Http.App` (documented in plain Blood's `AGENTS.md`). This mirrors PRD section 4.2 directly.
+  - `crud` requires HTTP `400` on malformed numeric path parameters (`/books/abc`), which Moskito provides via `moskito.StrictParams` while plain Blood must wrap `Root.Http.App` (documented in plain Blood's `AGENTS.md`).
   - `moskito generate resource` scaffolds `books` CRUD directly in Arm B, which is the core intended workflow being evaluated.
   - Both arms receive the same pre-warmed Blood package cache (via per-run `overlayfs`), while `MOSKITO_CACHE` starts empty on every run, slightly penalizing Arm B's first `moskito inspect`/`check` wall time.
 - **Excluded from scope:** PostgreSQL tasks (SQLite only to keep runs self-contained without external services), multi-file refactoring across large repositories, authentication/authorization, background job queues, and non-Claude agent CLIs (only the `claude` adapter is implemented).

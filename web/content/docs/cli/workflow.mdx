@@ -1,0 +1,99 @@
+---
+title: "Development workflow"
+description: "Run and reload a Moskito app, send isolated HTTP requests, inspect routes, review patches and check database and API changes."
+---
+
+## dev
+
+```sh
+moskito dev
+```
+
+Build, migrate and serve. Changes to `.blood` files, `.env` or `package.lock` trigger a reload. The port comes from `PORT`, then `.env`, then the default in `Settings`.
+
+A failed build or refused migration leaves the last good server running. Migrations run before the old server stops, so it can briefly see the new schema. Review any required approval with `moskito db plan`, apply the approved migration and save a file to retry.
+
+## call
+
+```sh
+moskito call GET /posts --header 'X-Request-Id: local-1'
+moskito call POST /posts --body '{"title":"Hi","body":"First","published":true}'
+moskito call --fresh 'POST /posts {"title":"Hi","body":"First","published":true}' 'GET /posts/1' --json
+moskito call --copy 'GET /posts' 'GET /posts/abc'
+```
+
+By default, `call` sends requests to `dev` or starts the app temporarily **using the real database**. Repeat `--header` for additional headers. Temporary server logs go to stderr.
+
+| Mode | Database |
+| --- | --- |
+| `--fresh` | Empty SQLite database with migrations applied |
+| `--copy` | Temporary copy of the project's SQLite database with migrations applied |
+
+Both modes delete the temporary database afterward. Pause concurrent writers before copying to avoid an inconsistent snapshot.
+
+A single request exits 0 below HTTP 400 and 1 for an error response. JSON `data` contains `status`, `headers`, `body` and `duration_ms`. JSON bodies stay structured. Quoted requests run in order and return a list. **A batch can exit 0 with a 404** if every request received a response.
+
+`call` times out after 60 seconds. Use a streaming client for SSE. Ctrl-C or SIGTERM cleans up processes started by `dev` or `call`. A forced kill can leave the server running.
+
+## inspect, routes and explain
+
+```sh
+moskito routes
+moskito inspect --json
+moskito inspect posts
+moskito explain posts.create --json
+```
+
+`routes` lists the API. `explain` gives the detail view of `inspect` for a resource or operation. IDs follow mounts, such as `teams.notes.get`. No `DATABASE_URL` is needed. See [inspection and caching](/docs/cli) for execution and trust boundaries.
+
+- `routes` includes served derived services and their mounts. Other services appear in `unserved`. Hand-registered routes are omitted.
+- Named lookups include `types`. `exact: false` flags possible wire differences such as flattened or renamed fields.
+- An error carrying data may have a null status. Missing effects are unknown. Ambiguous source locations have null lines.
+- Related tests install the service or a layer. Verify actual coverage in the test source.
+
+## openapi and api diff
+
+```sh
+moskito openapi > openapi.json
+moskito api diff openapi.json
+moskito api diff old.json new.json --json
+```
+
+Commit the export as a baseline. One file compares against code and two compare saved contracts. A breaking change exits 1 with code `breaking`. JSON changes contain `breaking`, `route`, `at` and `message`. See [contract compatibility](/docs/guides/routes-and-contracts).
+
+## review
+
+From a clean base checkout, supply a patch file or pipe a diff to stdin. Replace `feature-branch` with the proposed branch name.
+
+```sh
+moskito review change.patch --json
+git diff HEAD feature-branch | moskito review -
+```
+
+The CLI applies the patch to a private copy, compares contracts and plans migrations against copied SQLite data. PostgreSQL planning reads the target in `DATABASE_URL`. JSON `data` contains `api` and `database`. Client breakage, possible data loss or an inapplicable migration yields exit 1.
+
+<Callout type="warn">
+Review builds and runs changed code. Use trusted patches only. Hidden files are excluded. Review skips tests and misses behavior changes that preserve the types.
+</Callout>
+
+## db
+
+```sh
+moskito db schema
+moskito db diff
+moskito db plan --json
+moskito db migrate --dry-run
+moskito db migrate
+```
+
+The app owns these commands. `diff` exits 1 on drift. For unknown or destructive changes, inspect the [migration risk and approval hash](/docs/guides/database-and-migrations) before using `moskito db migrate --approve <hash>`.
+
+## check, test and doctor
+
+| Command | Behavior |
+| --- | --- |
+| `moskito check` | Runs and reports `blood check`, `blood lint` and the API diff when `openapi.json` exists |
+| `moskito test` | Forwards arguments to `blood test`, including `-k <name>`. Skips PostgreSQL tests without `TEST_DATABASE_URL` |
+| `moskito doctor` | Checks Blood, Clang, project files, dependencies, settings, database and port, with suggested fixes |
+
+`doctor` builds and queries the app. It can create a missing SQLite file. Setting values stay out of the report.

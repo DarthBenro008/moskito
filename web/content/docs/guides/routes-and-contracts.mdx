@@ -1,0 +1,87 @@
+---
+title: "Routes and contracts"
+description: "Declare typed Blood HTTP routes, map errors to statuses, validate path parameters and detect breaking OpenAPI changes with Moskito."
+---
+
+Start with the service. In the [posts example](https://github.com/DarthBenro008/moskito/blob/main/examples/posts/posts.blood), the service exposes a stored post through `Post` and accepts a narrower `Post.Draft` for creation. Those types keep private columns out of responses.
+
+```blood
+@derive(Copy, Eq, Show)
+enum Failure { TitleTaken, Database }
+
+impl http.Status for Failure {
+    fn status(e: Self) -> u16 { match e { .TitleTaken => 409, .Database => 500 } }
+}
+
+@derive(http.Api)
+service Posts {
+    /// Fetch one post.
+    @moskito.effects(reads: "posts")
+    @http.get(path: "/posts/{id}")
+    fn get(id: i64) -> Post fails { std.NotFound, Failure }
+
+    /// Create a post and reserve its title.
+    @moskito.effects(writes: "posts titles")
+    @http.post(path: "/posts", status: 201)
+    @http.body(post)
+    fn create(post: Post.Draft) -> Post fails { Failure }
+}
+```
+
+## Connect an implementation
+
+`@derive(http.Api)` produces `Posts.Http.App` and `Posts.Http.contract()`. The `Posts.Sql` layer implements the methods and declares `sql.Db` in its `needs`. With the host, task pool and database already provided, install the layers from the implementation outward.
+
+```blood
+provide {
+    moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
+    moskito.StrictParams(Posts.Http.contract()), moskito.web.Stack(.{})
+} { moskito.serve(port, .{})? }
+```
+
+The contract belongs to `StrictParams`. `moskito.serve` takes a port and options. A generated project mounts services under resource paths, so a child `/{id}` under `@http.mount(path: "/posts")` becomes `/posts/{id}`.
+
+## Distinguish invalid input from missing data
+
+| Request or failure | Response |
+| --- | --- |
+| `GET /posts/abc` with `StrictParams` | 400 with field and expected type |
+| Well-formed ID with no row | 404 from `std.NotFound` |
+| Invalid JSON body for the typed input | 422 before the method runs |
+| Successful `create` | 201 from the route declaration |
+| Duplicate title in the example | 409 from `Failure.TitleTaken` |
+| Other SQL failure in the example | 500 from `Failure.Database` |
+
+Blood checks the method's `fails` list. `impl http.Status` gives each application failure its HTTP status. The [web stack](/docs/guides/web-and-auth) replaces server error bodies before sending them.
+
+`StrictParams` checks a 404 against the matched pattern and parses integer and Boolean captures. A malformed value produces RFC 9457 problem details with extra fields.
+
+```json
+{"title":"Bad Request","status":400,"detail":"path parameter `id` must be i64","code":"invalid_path_parameter","field":"id","expected":"i64"}
+```
+
+## Set a body budget
+
+A route can raise or lower the [engine's buffer limit](/docs/guides/http-engine). For example, the engine test uses `@http.post(path: "/big", max_body: 2000000)`. The limit is in bytes. A declared length over the limit gets 413 before reading the body. Use a streaming handler for data that should never be buffered whole.
+
+## Record effects
+
+`@moskito.effects(writes: "posts titles")` lists both tables touched by the transaction. Combine `reads` and `writes` when appropriate. Use `@moskito.effects(reads: "")` to explicitly declare no effects. An omitted annotation leaves effects unknown. Inspection reports declarations without checking the SQL.
+
+## Publish and compare contracts
+
+Run these in a generated project. Commit the first export before changing the service.
+
+```sh
+moskito explain posts.create
+moskito openapi > openapi.json
+```
+
+After editing, compare the current code to that baseline. To compare two saved documents, pass both paths in chronological order.
+
+```sh
+moskito api diff openapi.json
+moskito api diff old.json new.json --json
+```
+
+OpenAPI 3.1 includes declared errors, limits and `x-moskito-effects`. Check `x-moskito-inexact` where the exporter cannot determine the wire shape. Removing an operation, requiring a new input or widening a response enum can break a client. A breaking diff exits 1. `moskito check` runs the comparison automatically when `openapi.json` exists.

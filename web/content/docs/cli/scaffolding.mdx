@@ -1,0 +1,83 @@
+---
+title: "Scaffolding"
+description: "Create a Blood project, generate typed CRUD with relations and limits, add fields, scaffold a Cloudflare Worker and update vendored Moskito packages."
+---
+
+Use `--dry-run` to preview file changes and `--json` for a machine-readable plan. Run generators from the workspace root. Avoid simultaneous edits. A write failure can leave some new files in place.
+
+## new
+
+```text
+moskito new <name> [--db sqlite|postgres|none] [--moskito <checkout>]
+```
+
+The destination must be new. The CLI locates framework sources through `--moskito`, then `MOSKITO_ROOT`, then the checkout used by the installer, then the current directory.
+
+| Driver | Configuration |
+| --- | --- |
+| `sqlite` (default) | File selected by `DATABASE_PATH` |
+| `postgres` | `DATABASE_URL` for the app and a disposable `TEST_DATABASE_URL` ending in `_test` for database tests |
+| `none` | HTTP only, persistent resource generation refused |
+
+The app reads settings from the environment or `.env`. Keep the five indented `// moskito:` markers in `app/main.blood` for routes, service dependencies, handlers, migrations and layers. Commit `vendor/` with the workspace, including `vendor/moskito/LICENSE`.
+
+## generate resource
+
+```sh
+moskito new journal && cd journal
+moskito generate resource users email:string:unique name:string 'bio:text?'
+moskito generate resource posts title:string:1..80 body:text author:users published:bool
+```
+
+Names are literal paths and table names. Start with a lowercase ASCII letter and use lowercase letters, digits and underscores, up to 63 bytes. The primary key `id` is automatic. Quote fields containing `?` to prevent shell expansion.
+
+| Field type | Blood type | Exact list filter |
+| --- | --- | --- |
+| `string` | `str` | Yes |
+| `text` | `str` | No |
+| `int` | `i64` | Yes |
+| `float` | `f64` | No |
+| `bool` | `bool` | Yes |
+| Existing resource, e.g. `author:users` | `author_id: i64` | Yes |
+
+`?` makes a value optional. `:unique` prevents duplicates. `rating:int:1..5` limits an integer, `pages:int:1..` sets a minimum and `title:string:1..80` bounds length in bytes. The API enforces ranges with 422. Direct SQL bypasses those range checks.
+
+### Generated operations
+
+- `GET /posts` returns at most 100 rows in ID order. Continue with the last ID in `?after=`. Combine filters as in `/posts?author_id=3&published=true`.
+- `POST /posts` creates a row. `GET`, `PUT` and `DELETE` on `/posts/{id}` fetch, fully replace and delete it.
+- `author:users` adds an indexed foreign key and `GET /posts/{id}/author` using a join. Missing referenced rows, duplicate unique values and deleting referenced rows return 409.
+
+Inspect `app/posts.blood` and `app/posts_tests.blood`. Migration versions follow the highest version in `app/`. Check ordering when merging branches.
+
+## generate field
+
+```sh
+moskito generate field posts rating:int:1..5 --default 3 --dry-run
+moskito generate field posts rating:int:1..5 --default 3
+moskito db plan
+```
+
+The generator updates types, whole-row queries, limits and tests and adds a migration. Existing rows get 3 here. Without `--default`, defaults depend on the type and lower limit. Optional fields get no value by default. A new unique field must be optional without an explicit default.
+
+Custom code stays in place. If the generator cannot recognize the required structure, it refuses without editing. Add references and new list filters manually.
+
+## generate cloudflare
+
+```text
+moskito generate cloudflare [--moskito <checkout>] [--dry-run] [--json]
+```
+
+Adds `worker/` to a SQLite or HTTP-only workspace. Read the [automatic migration warning](/docs/guides/cloudflare-workers) before deploying.
+
+## upgrade
+
+Commit your work first. Update the CLI checkout if needed, then preview the replacement.
+
+```sh
+moskito upgrade --dry-run
+moskito upgrade
+moskito check && moskito test
+```
+
+`upgrade` replaces `vendor/`, including the Cloudflare adapter when installed. It preserves `app/` and `AGENTS.md`. Pass `--moskito <checkout>` to select a specific source checkout.

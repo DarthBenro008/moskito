@@ -1,0 +1,81 @@
+---
+title: "Built for coding agents"
+description: "Discover Moskito routes, run isolated SQLite requests, review patches and retrieve Markdown docs. See measured token use across five coding tasks."
+---
+
+Moskito's CLI gives people and coding agents the same deterministic ways to discover, run and verify an app. It requires no model, API key or hosted AI service. A coding agent you choose to run separately may have its own requirements.
+
+## Start with the project
+
+Read the generated `AGENTS.md` for project commands and conventions. Edit it as the app evolves. Keep application changes in `app/` because `moskito upgrade` replaces `vendor/`. On an unfamiliar trusted project, start with the smallest relevant contract.
+
+```sh
+moskito inspect --json
+moskito explain posts.create --json
+```
+
+Use the route ID to locate inputs, output, failures, handler source and related tests. Read the handler before relying on declared effects. A related test can install a service without calling that operation.
+
+## Reproduce behavior safely
+
+For the [quickstart blog](/docs/quickstart), exercise creation and listing on one temporary SQLite copy. Pause other writers first.
+
+```sh
+moskito call --copy 'POST /posts {"title":"Hi","body":"First","published":true}' 'GET /posts' --json
+```
+
+Check each response's status and body. Batch success means every request received an answer. Use `--fresh` to start empty. Omitting both flags can write to the real database. Neither flag isolates external side effects such as sending mail.
+
+## Review and verify
+
+```sh
+moskito review change.patch --json
+moskito check && moskito test
+```
+
+Run `review` from the patch's base. It checks contract changes and migration risk in a private copy. Run checks and tests on the actual edited tree. Add a behavioral regression test for changes invisible in the types. Report any skipped PostgreSQL tests.
+
+<Callout type="warn">
+Inspection executes project code and review runs the patched app. Use trusted inputs. Review uses a copy of SQLite data, while PostgreSQL planning reads the server named in `DATABASE_URL`.
+</Callout>
+
+## Read these docs as Markdown
+
+| Request | Use |
+| --- | --- |
+| [`/llms.txt`](/llms.txt) | Compact index with descriptions and Markdown URLs |
+| [`/llms-full.txt`](/llms-full.txt) | All pages in one response |
+| [`/docs/quickstart.md`](/docs/quickstart.md) | One page by appending `.md` to its URL |
+| `Accept: text/markdown` | Request Markdown at the regular docs URL |
+
+```sh
+curl -fsSL https://moskito.benro.dev/llms.txt
+curl -fsSL -H 'Accept: text/markdown' https://moskito.benro.dev/docs/cli/workflow
+```
+
+Start with the index and fetch just the relevant pages. Use the [CLI reference](/docs/cli) for JSON schemas and exit statuses.
+
+## What the agent evaluations measured
+
+The December 2026 evaluation compared Claude Haiku 5.5 on Moskito and plain Blood 0.0.25 with `http` and `sql.sqlite`. Both arms received matching tools, budgets, starter data and similarly detailed project instructions. Hidden graders used a shared `./start.sh` convention, live HTTP and SQLite checks.
+
+Each row uses five trials per arm. All 50 runs represented here passed. Token counts are medians including cached input. CRUD comes from the first round and the four existing-app tasks come from a later round.
+
+| Task | Plain Blood | Moskito | Median reduction |
+| --- | ---: | ---: | --- |
+| Build persistent CRUD | 4,049,375 | 500,023 | 88% |
+| Add an action and a filter | 1,190,184 | 459,158 | 61% |
+| Add a field and migration | 814,566 | 408,388 | 50% |
+| Fix two bugs | 316,833 | 291,313 | 8%, inconclusive |
+| Review a risky patch | 200,631 | 201,483 | Essentially unchanged |
+
+The two feature tasks cleared the project's 25% savings goal for existing apps. There was no clear benefit for fixes or reviews.
+
+### Limits of the evidence
+
+- First-round results were worse for Moskito on the field, bug and review tasks. Those transcripts informed `generate field`, `review`, `call --fresh` and shorter project instructions. Rerunning those tasks favors the revised tools.
+- The action and filter task had no dedicated feature. Its author also worked on the tools, so the evaluation was not blind.
+- The first round shared networking and a busy build machine. The later round isolated networking and caches. Avoid comparing timings across rounds.
+- Five trials per arm give limited precision. Existing-app token ranges overlap. These tasks used one model and small SQLite apps. They provide no evidence about other agents or large PostgreSQL systems.
+
+Read the [method and reproduction commands](https://github.com/DarthBenro008/moskito/blob/main/evals/README.md), [first-round records](https://github.com/DarthBenro008/moskito/blob/main/evals/results/runs.jsonl) and [existing-app records](https://github.com/DarthBenro008/moskito/blob/main/evals/results/existing-app.jsonl).

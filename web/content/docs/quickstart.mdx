@@ -1,0 +1,107 @@
+---
+title: "Quickstart"
+description: "Install the Moskito CLI, generate a SQLite blog API in Blood, test a POST request and verify the project."
+---
+
+Build a local blog with a persistent `posts` table. Start with the prompt or follow the manual steps below.
+
+## Give a coding agent the task
+
+```text
+Install Moskito, a backend framework for the Blood language, and start a project with me.
+1. Check that `blood` and `clang` are installed. If not, follow https://github.com/anomalyco/blood#get-started. Ask me before installing system packages.
+2. Run: curl -fsSL https://raw.githubusercontent.com/DarthBenro008/moskito/main/install.sh | sh
+3. Run `moskito new my-app`, go into it, read AGENTS.md, then run `moskito doctor` and fix what it reports.
+4. Ask me what I want to build. Create the data with `moskito generate resource`, write the rest, and finish with `moskito check && moskito test`.
+5. Start it with `moskito dev` and show me one working request with `moskito call`.
+```
+
+## Install the CLI
+
+Install [Blood](https://github.com/anomalyco/blood#get-started), Clang and Git. This guide targets Blood 0.0.25.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DarthBenro008/moskito/main/install.sh | sh
+```
+
+The installer fetches the checkout into `$HOME/.moskito`, builds a release executable and links it into `$HOME/.local/bin`. Add that directory to `PATH` if your shell cannot find `moskito`. Run the installer again to update the CLI. From a checkout, `./install.sh` builds that checkout.
+
+## Build and verify a blog
+
+<Steps>
+<Step>
+### Create a workspace
+
+```sh
+moskito new blog
+cd blog
+moskito doctor
+```
+
+SQLite is the default. Read `AGENTS.md` for project conventions and `app/main.blood` for settings. `doctor` checks the toolchain, dependencies, settings, database and port. It may create the empty SQLite file.
+</Step>
+<Step>
+### Generate a resource
+
+```sh
+moskito generate resource posts title:string body:text published:bool
+moskito routes
+```
+
+Look in `app/posts.blood` and `app/posts_tests.blood`. You now have a migration, a test and five operations to list, create, fetch, replace and delete posts.
+</Step>
+<Step>
+### Start development mode
+
+```sh
+moskito dev
+```
+
+Wait for the ready message at `http://127.0.0.1:8080`. The first build can take a while. The CLI applies pending migrations before serving and watches for edits.
+</Step>
+<Step>
+### Write a post and read it back
+
+Run these commands in another terminal in the same `blog` directory.
+
+```sh
+moskito call POST /posts --body '{"title":"Hi","body":"First","published":true}'
+moskito call GET /posts/1
+```
+
+The first insert in an empty database returns `201 Created` with this body. The read returns `200`.
+
+```json
+{"id":1,"title":"Hi","body":"First","published":true}
+```
+
+Try `moskito call GET /posts/abc`. Expect `400` and `invalid_path_parameter` because the ID must parse as `i64`.
+</Step>
+<Step>
+### Check and test
+
+```sh
+moskito check && moskito test
+```
+
+Stop `dev` with Ctrl-C. Next, [add a field](/docs/cli/scaffolding) or [inspect the route contract](/docs/guides/routes-and-contracts).
+</Step>
+</Steps>
+
+## Add packages to an existing Blood app
+
+Skip scaffolding if you already have a workspace. Add the core package with Blood's package manager.
+
+```sh
+blood pkg add https://github.com/DarthBenro008/moskito.git --branch main --path packages/moskito --caps Clock,Fs,Net,Process,Random,Scheduler
+```
+
+For another package, keep the command through `--branch main` and replace the remaining arguments with one row.
+
+| Package | Arguments |
+| --- | --- |
+| `moskito.web` | `--path packages/web --name moskito.web --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio` |
+| `moskito.db` | `--path packages/db --name moskito.db --caps Clock,Stdio` |
+| `moskito.work` | `--path packages/work --name moskito.work --caps Process,Scheduler` |
+
+Review any `Grant` lines Blood prints. Copy the approved lines to `package.blood` or `workspace.blood` and repeat the command.

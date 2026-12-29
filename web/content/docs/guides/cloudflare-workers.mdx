@@ -1,0 +1,61 @@
+---
+title: "Cloudflare Workers"
+description: "Compile a Moskito app to WebAssembly, run Wrangler locally and use transactional Durable Object SQLite with lossless 64-bit integers."
+---
+
+A generated CRUD app compiles to **353,448 bytes raw** and **146,671 bytes gzipped** (`worker.wasm`, about 353 KB and 147 KB). This is the Wasm artifact alone. The JavaScript host has no runtime dependencies.
+
+## Generate and run locally
+
+Start in a project created with `moskito new` using SQLite or `--db none`. Install Node.js with npm, Clang and `wasm-ld` 19 or later.
+
+```sh
+moskito generate cloudflare --dry-run
+moskito generate cloudflare
+cd worker
+npm install
+npm run dev
+```
+
+Wrangler rebuilds when `app/` changes. The generated workspace adds `worker/` and serves the existing typed services. `moskito upgrade` refreshes `vendor/cloudflare/` too.
+
+The [build script](https://github.com/DarthBenro008/moskito/blob/main/packages/cloudflare/build.sh) looks for versioned tools including Clang 22 on `PATH` and in `/opt/homebrew/opt/llvm/bin` and `/usr/local/opt/llvm/bin`. Set `BLOOD_CC` and `BLOOD_WASM_LD` to override detection. Blood targets `wasm32-unknown-unknown` with size optimization and full LTO.
+
+## Choose the storage model
+
+| Native project | Worker behavior |
+| --- | --- |
+| SQLite | One Durable Object owns its SQLite database and serializes requests |
+| `--db none` | Stateless Worker |
+| PostgreSQL | Generation refused |
+
+For separate tenant databases, select a Durable Object per tenant in `worker/worker.mjs`. Each object has independent data and migration history. Threads and background worker pools are unavailable.
+
+<Callout type="warn">
+On the first request after deployment, each Durable Object automatically applies pending migrations, **including destructive changes**. Review `moskito db plan` on representative local data before deploying. That command cannot reach the object's live database. A migration failure rolls back the change, logs the cause and returns 500.
+</Callout>
+
+## Why Durable Object SQLite instead of D1?
+
+Consider creating a row, reading its generated ID and using it in a second insert. Both writes must roll back if the second fails. Local `workerd` tests found D1 required an upfront `db.batch([...])` and rejected interactive transaction commands, even with JSPI.
+
+Durable Object SQLite runs synchronous queries through `ctx.storage.sql` and bridges `ctx.storage.transaction` through JSPI on a serialized queue. Foreign keys are enabled. `sql.tx_write`, `sql.savepoint` and `moskito.db.migrate` retain their native behavior. The adapter uses `SELECT changes()` after writes to exclude secondary index updates from row counts.
+
+### Keep 64-bit values exact
+
+JavaScript numbers lose integer precision beyond `±(2^53 − 1)`. The adapter binds larger integers as decimal strings with `CAST(? AS INTEGER)`. It uses `typeof()` and text casts on reads to preserve the full `i64` range and distinguish a real `1.0` from an integer.
+
+List columns explicitly in `RETURNING`. Wildcards such as `RETURNING *` and `table.*` bypass rewriting and can produce `sql.Error.Decode` for out-of-range integers.
+
+## Runtime limits and recovery
+
+| Boundary | Default |
+| --- | --- |
+| Request body | 4 MiB, then 413 |
+| Request headers | 64 KiB, then 431 |
+| Response | 16 MiB |
+| Reusable input and output scratch buffers | 64 KiB each |
+
+Routes compile once per isolate. Larger transfers use temporary buffers, and the host refreshes memory views after Wasm calls. A `WebAssembly.RuntimeError` logs the decoded trap, rolls back open SQL transactions and discards the instance. The client gets a sanitized 500. The next request creates a fresh instance.
+
+`std.sys.Clock.sleep` does nothing here. Worker time advances across I/O boundaries. See the [complete example](https://github.com/DarthBenro008/moskito/tree/main/examples/cloudflare) for the adapter in use.

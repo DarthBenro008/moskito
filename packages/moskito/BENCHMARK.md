@@ -1,6 +1,6 @@
 # Raw engine measurements (Linux loopback)
 
-> For the full cross-framework comparison (Linux `io_uring`, macOS `kqueue`, Blood `http.serve`, Rust Axum, Bun, Go Fiber, Go `net/http`, Fastify, Express, hardware counters, `io_uring` vs `epoll`, and binary sizes), see [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md).
+> For the full cross-framework comparison (Linux `io_uring`, macOS `kqueue`, Blood `http.serve`, Rust Axum, Bun, Go Fiber, Go `net/http`, Fastify, Express, hardware counters, `io_uring` vs `epoll`, and binary sizes), see [`web/content/docs/benchmarks.mdx`](../../web/content/docs/benchmarks.mdx).
 
 Server CPU microseconds per request: the median of all rounds, then the lowest and highest. Lower is
 better. Blood 0.0.25, Linux 6.12, a shared virtual machine with 4 cores: one I/O thread on core 0 and
