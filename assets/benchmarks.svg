@@ -276,7 +276,7 @@
 
     <g transform="translate(0, 26)">
       <rect x="0" y="0" width="166" height="58" rx="8" class="pill"/>
-      <text x="12" y="20" class="pill-k">Moskito io_uring</text>
+      <text x="12" y="20" class="pill-k">Moskito</text>
       <text x="12" y="42" class="pill-v">6,387 inst</text>
       <text x="106" y="42" class="val-sub">1.03 MB</text>
 
