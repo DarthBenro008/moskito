@@ -5,7 +5,7 @@ export const appName = 'Moskito';
 export const tagline = 'The backend framework for Blood. Small, fast, and able to explain itself.';
 export const siteDescription =
   'Moskito is an open source backend framework for the Blood language. One codebase becomes a small native binary or a Cloudflare Worker, with typed routes, migrations and a CLI that lets people and coding agents verify every change.';
-export const siteUrl = (import.meta.env.VITE_SITE_URL || 'https://moskito.benro.dev').replace(/\/+$/, '');
+export const siteUrl = (import.meta.env.VITE_SITE_URL || 'https://moskito.dev').replace(/\/+$/, '');
 
 export const docsRoute = '/docs';
 export const docsImageRoute = '/og/docs';

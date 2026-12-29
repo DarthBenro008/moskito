@@ -244,7 +244,7 @@ The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@12
 
 ## Documentation
 
-- [Documentation (`moskito.benro.dev`)](https://moskito.benro.dev) ([source](web/content/docs/index.mdx)) — Fumadocs + TanStack Start with [`/llms.txt`](https://moskito.benro.dev/llms.txt), [`/llms-full.txt`](https://moskito.benro.dev/llms-full.txt), and per-page `.md` endpoints for coding agents
+- [Documentation (`moskito.dev`)](https://moskito.dev) ([source](web/content/docs/index.mdx)) — Fumadocs + TanStack Start with [`/llms.txt`](https://moskito.dev/llms.txt), [`/llms-full.txt`](https://moskito.dev/llms-full.txt), and per-page `.md` endpoints for coding agents
 - [Benchmarks](web/content/docs/benchmarks.mdx) · [CLI reference](cli/README.md) · [Examples](examples)
 - Packages: [moskito](packages/moskito/README.md), [web](packages/web/web.blood), [db](packages/db/README.md), [work](packages/work/README.md), [cloudflare](packages/cloudflare/README.md)
 

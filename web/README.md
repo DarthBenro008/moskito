@@ -11,7 +11,7 @@ bun run preview       # the build, in the Workers runtime
 bun run deploy        # build, then deploy to Cloudflare Workers
 ```
 
-Set `VITE_SITE_URL` at build time when the site is not at `https://moskito.benro.dev`. Canonical links, the sitemap, `robots.txt` and `llms.txt` use it.
+Set `VITE_SITE_URL` at build time when the site is not at `https://moskito.dev`. Canonical links, the sitemap, `robots.txt` and `llms.txt` use it.
 
 | Path | Holds |
 | --- | --- |
@@ -29,6 +29,6 @@ Set `VITE_SITE_URL` at build time when the site is not at `https://moskito.benro
 
 ## Deploying
 
-The site is the Worker `moskito-web` at <https://moskito.benro.dev>, set up in `wrangler.jsonc`. Set `CLOUDFLARE_ACCOUNT_ID` if your login has several accounts.
+The site is the Worker `moskito-web` at <https://moskito.dev>, set up in `wrangler.jsonc`. Set `CLOUDFLARE_ACCOUNT_ID` if your login has several accounts.
 
 `@cloudflare/vite-plugin` stays on 1.x, since 2.x does not read `wrangler.jsonc`.
