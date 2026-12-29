@@ -33,7 +33,6 @@ Blood asks you to approve what a package may access. If it prints `Grant` lines,
 | Login guard, request IDs, logs, CORS, security headers | `--path packages/web --name moskito.web --caps Clock,Fs,Net,Process,Random,Scheduler,Stdio` |
 | Migrations and test databases | `--path packages/db --name moskito.db --caps Clock,Stdio` |
 | Background jobs and messages between threads | `--path packages/work --name moskito.work --caps Process,Scheduler` |
-| The io_uring server | `--path packages/net --name moskito.net --caps Clock,Net,Process,Scheduler` |
 
 Or install the command yourself. You need [Blood](https://github.com/anomalyco/blood#get-started) and Clang first.
 
@@ -78,20 +77,25 @@ The app answered 400 Bad Request.
 
 ## Benchmarks
 
-One typed JSON route, `GET /posts/{id}`, each server alone on one CPU core. Higher is better, except in the last column.
+<img src="assets/benchmarks.svg" width="100%" alt="Moskito HTTP engine benchmarks on Linux io_uring and macOS kqueue">
 
-| | Requests/s, 64 connections | Requests/s, 1000 connections | CPU per request |
-| --- | ---: | ---: | ---: |
-| **Moskito, io_uring engine** (experimental) | **199,000** | **196,000** | **4.6 µs** |
-| Rust axum 0.8 | 171,000 | 100,000 | 5.8 µs |
-| Bun 1.4 | 149,000 | 91,000 | 6.8 µs |
-| **Moskito, default server** | **98,000** | **74,000** | **10.2 µs** |
-| Fastify 5 (Node 26) | 78,000 | 49,000 | 12.8 µs |
-| Express 5 (Node 26) | 38,000 | 29,000 | 26.7 µs |
+One typed JSON route (`GET /posts/{id}`), each server on one CPU core (`GOMAXPROCS=1` for Go), median of five interleaved rounds. Higher is better, except latency, CPU, and instructions.
 
-Median of five rounds on a shared 4-core virtual machine (AMD EPYC 9355P, Linux 6.12, December 2026), over loopback. Single rounds varied by a third and sometimes more, so read this as a ranking, not as exact speeds. Logging and databases are off everywhere; in a real app your queries will cost more than any of these servers. The default server hands each request to a worker thread, so a slow query never holds up other clients. The io_uring engine is opt-in and runs quick handlers without that step.
+| Server | Linux `io_uring` (64 / 1k conns) | Linux CPU / user inst | macOS `kqueue` (64 / 1k conns) | Binary (Linux) |
+| --- | ---: | ---: | ---: | ---: |
+| **Moskito (`workers: 0`)** | **263k / 201k** | **3.7 µs / 6.4k** | **195k / 179k** | **1.03 MB** |
+| Blood `http.serve` | 217k / 171k | 4.6 µs / 8.5k | 191k / 169k | — |
+| Rust axum 0.8 | 153k / 95k | 6.5 µs / 12.9k | 165k / 138k | 1.09 MB |
+| Bun 1.4 | 140k / 121k | 7.1 µs / 13.2k | 161k / 142k | — |
+| Go Fiber (`fasthttp`) | 127k / 84k | 7.7 µs / 14.9k | 161k / 135k | 9.73 MB |
+| **Moskito (16 workers, default)** | **107k / 100k** | **9.3 µs / —** | **130k / 110k** | **1.03 MB** |
+| Fastify 5 (Node 26) | 86k / 57k | 11.7 µs / — | 100k / 66k | — |
+| Go 1.24 `net/http` | 83k / 47k | 12.1 µs / 44.9k | 115k / 94k | 8.50 MB |
+| Express 5 (Node 26) | 40k / 29k | 24.8 µs / — | 67k / 58k | — |
 
-Run it yourself with [`bench/run.sh`](bench/run.sh). More detail, and where the engine does not win, is in its [measurements](packages/net/BENCHMARK.md).
+Linux runs on a shared 4-core VM (AMD EPYC 9355P, Linux 6.12); macOS runs on an Apple M5 Pro alongside desktop workloads (December 2026). Logging and databases are off everywhere — in a real app your queries will cost more than any of these servers. By default `moskito.serve` runs handlers on 16 worker threads so a slow query never stalls other clients; pass `.{ workers: 0 }` when handlers never block.
+
+Run it yourself with [`bench/run.sh`](bench/run.sh). Full methodology, hardware counters, `io_uring` vs `epoll` study, worker comparisons, and binary sizes are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## What a route looks like
 
@@ -148,7 +152,7 @@ impl http.Status for Database {
 - [Authentication for every route](examples/auth/main.blood) with one layer: a new route needs a login until you mark it `public: true`.
 - Requests run on several threads, with a clean shutdown.
 - [`moskito.work`](packages/work/README.md) for typed background jobs and messages between threads.
-- [`moskito.net`](packages/net/README.md), an experimental, opt-in HTTP engine on io_uring.
+- [Our own HTTP engine](packages/moskito/README.md) (`io_uring` on Linux, `kqueue` on macOS, `WSAPoll` on Windows), which also streams large bodies and server-sent events.
 - [One command](packages/cloudflare/README.md) to serve the same app from Cloudflare Workers.
 
 Each part is a separate package. Your program compiles only what it uses.
@@ -195,9 +199,9 @@ Median tokens, cached input included. Our goal for changes to an existing app is
 
 ## Limits and what's next
 
-- **Works today:** the workflow above, on SQLite and PostgreSQL. Only Linux has been run for `moskito.net`.
+- **Works today:** the workflow above, on SQLite and PostgreSQL. The server has been run on Linux and macOS, not on Windows.
 - **No releases yet:** `moskito new` copies the framework into `vendor/` in your project, and `moskito upgrade` replaces that copy.
-- **`moskito.net`** has no TLS, and typed apps on it cannot stream.
+- **The server** has no TLS, so put a proxy in front of it. Typed routes cannot stream, but a [handler beside them](examples/live/main.blood) can.
 - **Background jobs** live in memory. They are lost if the process dies.
 - **Cloudflare Workers:** no PostgreSQL, threads or background work. Migrations run by themselves there, destructive ones included, so review them before you deploy.
 - **Next:** sessions, rate limiting, caching, durable queues and scheduled tasks. See the [product requirements](docs/PRD.md).
@@ -213,7 +217,7 @@ Median tokens, cached input included. Our goal for changes to an existing app is
 blood test --skip-tag postgres      # SQLite only; drop the flag with PostgreSQL running
 (cd examples/posts && moskito inspect)
 examples/posts/smoke.sh             # live create, restart and read back
-python3 packages/net/live.py                 # live server suite: limits, slow clients, refused requests
+python3 packages/moskito/live.py    # live server suite: limits, slow clients, refused requests
 examples/jobs/smoke.sh              # live background jobs, overload and shutdown
 ```
 
@@ -232,9 +236,9 @@ The PostgreSQL test uses `TEST_DATABASE_URL`, or `postgres://postgres:moskito@12
 ## Documentation
 
 - [Command reference](cli/README.md)
-- Packages: [web](packages/web/web.blood), [db](packages/db/README.md), [work](packages/work/README.md), [net](packages/net/README.md), [cloudflare](packages/cloudflare/README.md)
+- Packages: [moskito](packages/moskito/README.md), [web](packages/web/web.blood), [db](packages/db/README.md), [work](packages/work/README.md), [cloudflare](packages/cloudflare/README.md)
 - [Examples](examples)
-- Design: [product requirements](docs/PRD.md), [feasibility findings](docs/feasibility.md)
+- Design & measurements: [benchmarks](docs/BENCHMARKS.md), [product requirements](docs/PRD.md), [feasibility findings](docs/feasibility.md)
 
 ## License
 

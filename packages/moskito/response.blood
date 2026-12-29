@@ -1,22 +1,48 @@
 namespace moskito.net
 
 pub service Handler {
-    /// All slices borrow this request. The head includes the request line and the final CRLF.
+    /// All slices borrow this request. The target starts with its path, even if the client sent a whole
+    /// URL. The head includes the request line and the final CRLF.
     fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> Response
     /// Asked when the head has arrived. If true, a worker runs `stream` instead of `handle`, without
     /// waiting for the body and without a limit on its size. This needs `Options.workers`.
     fn streams(_method: [u8], _target: [u8], _head: [u8]) -> bool { false }
     fn stream(_method: [u8], _target: [u8], _head: [u8], move io: Exchange) { io.reply(Response { status: 501 }) }
+    /// Asked once per request, when its head has arrived. `body` tells whether one follows.
+    fn plan(method: [u8], target: [u8], head: [u8], _body: bool) -> Plan {
+        if Handler.streams(method, target, head) { .Stream } else { .Buffer {} }
+    }
+    /// Runs `handle`. A layer can replace this to take over the buffer of the request: if the request is
+    /// all of `rx`, it may leave anything there. `spare` is an unused buffer, and may be used likewise.
+    fn answer(mut rx: std.bytes.Bytes, mut _spare: std.bytes.Bytes, p: Parts) -> Response {
+        let s = rx.view_range(p.start, p.end)
+        Handler.handle(s[0..p.method], target(s, p.path, p.target), s[0..p.head], s[p.head..s.len])
+    }
 }
+
+/// How to receive a request. A body over `most` bytes, or else over `Limits.body`, is answered 413.
+@derive(Copy)
+pub enum Plan { Buffer { most: Option<u64> = .None }, Stream }
+
+/// A request in `rx[start..end]`. The other offsets count from `start`: the ends of the method, of the
+/// target and of the head, and where the path in the target starts.
+@derive(Copy)
+pub struct Parts { start: u64, end: u64, method: u64, path: u64, target: u64, head: u64 }
+
+priv fn target(s: [u8], path: u64, end: u64) -> [u8] { if path == end { "/" } else { s[path..end] } }
 
 pub struct Header { name: str, value: str }
 
-pub enum Body { Text(str), Bytes(Vec<u8>) }
+/// `Sized` answers HEAD with the length of a body that was never made.
+pub enum Body { Text(str), Bytes(Vec<u8>), Sized(u64) }
 
 pub struct Response {
     status: u16 = 200,
     content_type: str = "text/plain",
     headers: Vec<Header> = [],
+    /// More headers, as whole lines that each end in CRLF. `Connection: close` works. Other lines that
+    /// are not valid or that the server writes itself are left out.
+    lines: str = "",
     body: Body = .Text(""),
 }
 
@@ -53,10 +79,34 @@ priv fn pair(mut out: std.bytes.Bytes, n: u8) {
 priv fn valid(r: Response) -> bool {
     if r.status < 200 || r.status > 599 || !field(r.content_type) { return false }
     for h in r.headers {
-        if !token(h.name) || !field(h.value) || same(h.name, "Content-Length") ||
-            same(h.name, "Transfer-Encoding") || same(h.name, "Connection") || same(h.name, "Date") { return false }
+        if !token(h.name) || !field(h.value) || ours(h.name) { return false }
     }
     true
+}
+
+priv fn ours(name: [u8]) -> bool {
+    same(name, "Date") || same(name, "Connection") || same(name, "Content-Length") || same(name, "Transfer-Encoding")
+}
+
+/// Writes the good lines of `s`. Returns true if one asks to close the connection.
+priv fn write_lines(mut out: std.bytes.Bytes, s: [u8]) -> bool {
+    let close = false
+    let i = 0u64
+    while i < s.len {
+        let end = std.bytes.find_byte(s, i, s.len, 13)
+        while end + 1 < s.len && s[end+1] != 10 { end = std.bytes.find_byte(s, end + 1, s.len, 13) }
+        if end + 1 >= s.len { break }
+        let line = s[i..end]
+        let name = line[0..name_end(line)]
+        if name.len > 0 && name.len < line.len && line[name.len] == 58 && field(line) {
+            if same(name, "Connection") { close = close || lists(line[name.len+1..line.len], "close") }
+            else if !ours(name) && !same(name, "Content-Type") && !same(name, "Trailer") && !same(name, "Upgrade") {
+                out.push_bytes(s[i..end+2])
+            }
+        }
+        i = end + 2
+    }
+    close
 }
 
 priv fn reason(status: u16) -> view str {
@@ -77,16 +127,17 @@ priv fn reason(status: u16) -> view str {
 /// Replies that have no body.
 priv fn empty(status: u16) -> bool { status == 204 || status == 205 || status == 304 }
 
-priv fn content(r: Response) -> [u8] { match r.body { .Text(s) => s, .Bytes(b) => b.view_of() } }
+priv fn content(r: Response) -> [u8] { match r.body { .Text(s) => s, .Bytes(b) => b.view_of(), .Sized(_) => "" } }
 
-priv fn write_response(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response) {
-    let body = content(r)
-    write_head(mut out, start, h, r, .Some(body.len))
-    if !h.bodyless && !empty(r.status) { out.push_bytes(body) }
+priv fn size(r: Response) -> u64 { if r.body is .Sized(n) { n } else { content(r).len } }
+
+priv fn write_response(mut out: std.bytes.Bytes, start: [u8], mut h: Head, r: Response) {
+    write_head(mut out, start, mut h, r, .Some(size(r)))
+    if !h.bodyless && !empty(r.status) { out.push_bytes(content(r)) }
 }
 
 /// A body without a length is chunked, or ends with the connection.
-priv fn write_head(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response, length: Option<u64>) {
+priv fn write_head(mut out: std.bytes.Bytes, start: [u8], mut h: Head, r: Response, length: Option<u64>) {
     if r.status == 200 && !h.old { out.push_bytes(start) }
     else {
         out.push_str(if h.old { "HTTP/1.0 " } else { "HTTP/1.1 " })
@@ -96,8 +147,6 @@ priv fn write_head(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response, 
         out.push_str("\r\n")
         out.push_bytes(start[OK.len()..start.len])
     }
-    if h.close { out.push_str("Connection: close\r\n") }
-    else if h.old { out.push_str("Connection: keep-alive\r\n") }
     if !r.content_type.is_empty() {
         out.push_str("Content-Type: ")
         out.push_str(r.content_type)
@@ -109,6 +158,9 @@ priv fn write_head(mut out: std.bytes.Bytes, start: [u8], h: Head, r: Response, 
         out.push_str(header.value)
         out.push_str("\r\n")
     }
+    if !r.lines.is_empty() && write_lines(mut out, r.lines) { h.close = true }
+    if h.close { out.push_str("Connection: close\r\n") }
+    else if h.old { out.push_str("Connection: keep-alive\r\n") }
     if r.status == 204 || r.status == 304 { out.push_str("\r\n") ; return }
     if length is .Some(n) {
         out.push_str("Content-Length: ")

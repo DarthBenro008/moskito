@@ -1,0 +1,178 @@
+namespace moskito.net
+
+/// The token of the listener. Finished work has the next one, then come the connections.
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const INBOX: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Reads what has arrived and answers it.
+// Level-triggered, with at most one interest. Pause reads until queued bytes drain.
+priv fn ready(mut c: Conn, mut e: Env, shared: Shared, i: u64)
+    needs { std.sys.Net, Handler } fails { std.sys.IoError } {
+    if c.tx.is_empty() {
+        let f = std.os.from_raw(c.fd)
+        defer { let _ = std.os.into_raw(move f) }
+        if c.rx.cap() == 0 { c.rx = take(mut e) }
+        // Most requests are small. The rest of a large one comes in larger pieces.
+        let most = if c.rx.is_empty() { 16384 } else { BATCH }
+        if std.sys.Net.recv_upto(f, mut c.rx, most)? == 0 { c.closing = true ; c.eof = true ; return }
+        if c.linger { give(mut e, mut c.rx) ; return }
+        respond(mut c, mut e, shared, i)
+    }
+    flush(mut c, mut e, shared, i)?
+}
+
+/// Sends until the client is slow or nothing is left. Sending makes room for further replies.
+priv fn flush(mut c: Conn, mut e: Env, shared: Shared, i: u64)
+    needs { std.sys.Net, Handler } fails { std.sys.IoError } {
+    let f = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    // Bounded, as a stream could keep this thread from all other connections.
+    for _ in 0..16 {
+        if c.tx.is_empty() || c.abort { break }
+        let n = std.sys.Net.send_from(f, c.tx, c.offset)?
+        if n == 0 { c.abort = true ; break }
+        sent(mut c, n, mut e, shared, i)
+        if c.offset != 0 { break }
+    }
+}
+
+/// Nothing can be read for this connection now.
+priv fn blocked(c: Conn) -> bool { c.busy || (c.pipe is .Some(_) && !hungry(c)) }
+
+/// Goes on with a connection that is ready, or that another thread has news for.
+priv fn advance(mut p: std.sys.Poller, mut l: Loop, i: u64, shared: Shared, readable: bool)
+    needs { Handler, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let c = l.slots[i]
+    if readable && c.tx.is_empty() && blocked(c) {
+        // More input, or a hang-up, which would be reported again and again. Look again when it can be read.
+        std.sys.Poll.deregister(mut p, c.fd) ?? ()
+        l.slots[i].watched = .None
+        return
+    }
+    let done = if readable { try ready(mut l.slots[i], mut l.env, shared, i) } else { try flush(mut l.slots[i], mut l.env, shared, i) }
+    if done is .Err(e) && !(e.kind is .WouldBlock) { l.slots[i].abort = true }
+    watch(mut p, mut l, i, shared)?
+}
+
+/// Waits for what the connection needs next, or closes it.
+priv fn watch(mut p: std.sys.Poller, mut l: Loop, i: u64, shared: Shared)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let c = l.slots[i]
+    let fd = c.fd
+    let old = c.watched
+    let done = finished(c)
+    // Most workers answer before more input arrives, so a blocked connection stays watched until then.
+    let want: Option<std.sys.InterestFlag> = if done || (old is .None && c.tx.is_empty() && blocked(c)) { .None }
+        else if c.tx.is_empty() { .Some(.Readable) } else { .Some(.Writable) }
+    if want == old && !done { return }
+    match want {
+        .None => if old is .Some(_) { std.sys.Poll.deregister(mut p, fd) ?? () },
+        .Some(w) => {
+            let token = std.sys.Token { raw: i + 2 }
+            if old is .Some(_) { std.sys.Poll.modify(mut p, fd, token, std.sys.Interest.of(w))? }
+            else { std.sys.Poll.register(mut p, fd, token, std.sys.Interest.of(w))? }
+        },
+    }
+    l.slots[i].watched = want
+    if done { release(mut l, i, shared) }
+}
+
+/// Accepts what is waiting, at most 64, and shares it with `peers`. Returns false if that has to pause.
+priv fn accept(mut p: std.sys.Poller, mut l: Loop, listener: i32, peers: Vec<Outbox>, mut turn: u64, shared: Shared) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let f = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move f) }
+    let failed = 0u64
+    for _ in 0..64 {
+        match move (try std.sys.Net.accept_nonblocking(f)) {
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                if e.kind is .Other { code } && scarce(code) { return false }
+                failed += 1
+            },
+            .Ok(client) => {
+                let fd = std.os.into_raw(move client)
+                turn = if turn >= peers.len() { 0 } else { turn + 1 }
+                if turn == 0 {
+                    if add(mut l, fd, shared) is .Some(i) { watch(mut p, mut l, i, shared)? }
+                } else {
+                    let to = peers[turn-1]
+                    if to.done.try_send(.Accept { fd }) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+                    ring(to.wake)
+                }
+            },
+        }
+    }
+    failed < 64
+}
+
+priv fn drop_peers(move peers: Vec<Outbox>) { for o in move peers { drop_outbox(move o) } }
+
+priv fn run_poll(mut listener: i32, cfg: Options, shared: Shared)
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    let l = new_loop(cfg, .Poll { p: p.waker(INBOX)? })
+    defer cleanup(move l)
+    let read = std.sys.Interest.of(.Readable)
+    let peers = Vec.new_linear<Outbox>()
+    defer drop_peers(move peers)
+    let turn = 0u64
+    let accepting = listener >= 0
+    if accepting { std.sys.Poll.register(mut p, listener, LISTENER, read)? }
+    else if shared.peers.try_send(share_outbox(l.env.out)) is .Err(back) {
+        match move back { .Full { item } | .Closed { item } => drop_outbox(move item) }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick = 0u64
+    loop {
+        if (try std.sys.Poll.wait(mut p, mut events, .Some(TICK))) is .Err(e) {
+            if !(e.kind is .Other { code } && code == std.os.EINTR) { fail e }
+            events.clear()
+        }
+        l.env.now = std.sys.Clock.now() / 1000000
+        for e in events {
+            if e.token.raw == LISTENER.raw {
+                while cfg.threads > 1 {
+                    match move shared.peers.try_recv() { .Ok(o) => peers.push_linear(move o), .Err(_) => break }
+                }
+                accepting = accept(mut p, mut l, listener, peers, mut turn, shared)?
+                // The listener stays ready, so stop watching it until the next tick instead of spinning.
+                if !accepting { std.sys.Poll.deregister(mut p, listener)? }
+                continue
+            }
+            if e.token.raw == INBOX.raw {
+                hush(l.env.out.wake)
+                while l.env.done.try_recv() is .Ok(n) {
+                    let .Some(i) = heed(mut l, shared, move n) else { continue }
+                    advance(mut p, mut l, i, shared, false)?
+                }
+                continue
+            }
+            let i = e.token.raw - 2
+            if l.slots[i].fd >= 0 { advance(mut p, mut l, i, shared, true)? }
+        }
+        if l.env.now >= next_tick {
+            next_tick = l.env.now + TICK / 1000000
+            let stop = shared.stop.load(.Acquire) != 0
+            if stop && listener >= 0 {
+                if accepting { std.sys.Poll.deregister(mut p, listener)? }
+                hang_up(mut listener)
+            }
+            tick(mut l.env, stop)
+            if !accepting && listener >= 0 {
+                std.sys.Poll.register(mut p, listener, LISTENER, read)?
+                accepting = true
+            }
+            if due(mut l) {
+                for i in 0..l.slots.len() {
+                    if overdue(mut l, i) {
+                        l.slots[i].abort = true
+                        watch(mut p, mut l, i, shared)?
+                    }
+                }
+            }
+        }
+        if l.env.drain != 0 && l.free.len() == l.slots.len() { break }
+    }
+}

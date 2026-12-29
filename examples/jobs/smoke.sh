@@ -15,4 +15,4 @@ kill "$pid"; wait "$pid" # a clean shutdown exits 0
 accepted=$(echo "$codes" | grep -c 202)
 echo "accepted $accepted, refused $(echo "$codes" | grep -c 503), sent $(sort -u "$dir/out" | wc -l)"
 ! echo "$codes" | grep -qv -e 202 -e 503
-[ "$accepted" -lt 300 ] && [ "$(sort -u "$dir/out" | wc -l)" = "$accepted" ]
+[ "$accepted" -lt 300 ] && [ "$(sort -u "$dir/out" | wc -l)" -eq "$accepted" ]

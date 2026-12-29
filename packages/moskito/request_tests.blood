@@ -1,7 +1,8 @@
 namespace moskito.net
 
 priv fn decode(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
-    if read_head(mut d, s, limits)? { read_body(mut d, s, limits)? } else { 0 }
+    d.most = limits.body
+    if read_head(mut d, s, limits)? { read_body(mut d, s, limits.header)? } else { 0 }
 }
 
 test "framing survives every split" {
@@ -49,6 +50,27 @@ test "limits and unsafe response fields" {
     assert !valid(Response { content_type: "text/plain\r\nX: injected" })
     assert !valid(Response { headers: [Header { name: "X", value: "a\nb" }] })
     assert !valid(Response { headers: [Header { name: "Content-Length", value: "100" }] })
+}
+
+test "the target may be a whole URL" {
+    for (text, path) in [("GET /a?b HTTP/1.1", "/a?b"), ("GET http://h/a?b HTTP/1.1", "/a?b"), ("GET HTTPS://[::1]:8/a HTTP/1.1", "/a"),
+        ("GET http://h HTTP/1.1", "/"), ("GET http://h?b HTTP/1.1", "?b"), ("OPTIONS * HTTP/1.1", "*")] {
+        let h = Head {}
+        request_line(mut h, text, Limits {})?
+        assert std.bytes.eq(target(text, h.path, h.target), path)
+    }
+    for text in ["GET * HTTP/1.1", "GET a HTTP/1.1", "GET http:// HTTP/1.1", "GET http:///a HTTP/1.1", "GET http://u@h/ HTTP/1.1",
+        "GET ftp://h/ HTTP/1.1", "GET http:/h/ HTTP/1.1", "GET h:80 HTTP/1.1", "GET http: HTTP/1.1", "GET : HTTP/1.1"] {
+        let h = Head {}
+        assert (try request_line(mut h, text, Limits {})) is .Err
+    }
+}
+
+test "whole header lines are sent, except bad ones and our own" {
+    let out = std.bytes.Bytes.new()
+    assert !write_lines(mut out, "A: 1\r\nDate: x\r\nContent-Length: 9\r\nConnection: Upgrade\r\nbad\r\n: x\r\nB: 1\rC: 2\r\nD: \0\r\nE: 5\r\nF: 6")
+    assert std.bytes.eq(out.view_of(), "A: 1\r\nE: 5\r\n")
+    assert write_lines(mut out, "connection: x, Close\r\n")
 }
 
 test "random header split agrees with one pass" (seed: u64, mut t: std.Tape) {

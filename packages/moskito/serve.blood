@@ -1,144 +1,138 @@
 namespace moskito
 
-@derive(Copy)
 pub struct ServeOptions {
-    /// `http.ANY_ADDR` accepts connections from other machines.
-    pub addr: u32 = http.LOOPBACK,
-    /// Requests that run at the same time. A handler waiting on a database holds its thread.
-    pub threads: u64 = 16,
-    /// Requests admitted at once, running or queued. Any more are answered 503 with `Retry-After`.
-    pub max_in_flight: u64 = 1024,
+    /// `.V4(std.sys.Ipv4Addr.UNSPECIFIED)` accepts connections from other machines.
+    pub addr: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST),
+    /// Requests that run at the same time. A handler waiting on a database holds its thread. With 0
+    /// handlers run on the I/O threads, which is the fastest way if none of them ever waits.
+    pub workers: u64 = 16,
+    /// Threads that do the socket I/O. One is enough unless the handlers do almost nothing.
+    pub io_threads: u64 = 1,
+    /// Requests that may wait for a worker. Any more are answered 503 with `Retry-After`.
+    pub queue: u64 = 1024,
+    /// Open connections. Further clients are answered 503.
+    pub connections: u64 = 16384,
+    /// A route's own `max_body` replaces `limits.body`.
+    pub limits: moskito.net.Limits = moskito.net.Limits {},
+    pub idle_ms: u32 = 30000,
+    pub read_ms: u32 = 10000,
+    pub write_ms: u32 = 60000,
     /// How long open requests may take to finish after SIGINT or SIGTERM.
     pub drain_ms: u64 = 5000,
 }
 
-/// One request on its way from the I/O thread to a worker.
-priv linear struct Work { priv job: http.OffloadJob<http.Outcome>, priv req: http.Request }
-
 /// Serves the provided app until SIGINT or SIGTERM, lets open requests finish, then returns, so
 /// `defer`red cleanup such as closing a database pool still runs.
 ///
-/// One thread does all socket I/O and passes each request over a channel to `threads` workers, so a
-/// slow handler never delays an unrelated request. Every layer under the app is shared by the
-/// workers: the compiler refuses one whose state is not safe to share.
-pub fn serve(port: u16, contract: http.ApiContract, options: ServeOptions)
+/// The I/O threads pass each request to one of `workers` threads, so a slow handler never delays an
+/// unrelated request. Every layer under the app is shared by the workers: the compiler refuses one
+/// whose state is not safe to share.
+pub fn serve(port: u16, options: ServeOptions = ServeOptions {})
     needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict }
-    requires options.threads > 0 {
+    requires options.io_threads > 0 && options.connections > 0 {
+    let o = options
     let router = http.compile_app()?
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: options.addr, port, drain_ms: options.drain_ms })?
-    defer handle.release()
-    let work = std.sync.Channel.new<Work>(0)
-    let io_error: Option<std.sys.IoError> = .None
-    let conflict: Option<http.RouteConflict> = .None
-    scope {
-        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..options.threads {
-            workers.push_linear(fork { run_requests(work, router) })
+    provide { Routes(router, o.limits.body) } {
+        moskito.net.serve(std.sys.SocketAddr.from_ip(o.addr, port), moskito.net.Options {
+            threads: o.io_threads, workers: o.workers, queue: o.queue, connections: o.connections, limits: o.limits,
+            idle_ms: o.idle_ms, read_ms: o.read_ms, write_ms: o.write_ms, drain_ms: o.drain_ms,
+        })?
+    }
+}
+
+/// Answers one request from the routes. Call this from your own `moskito.net.Handler` to stream some
+/// requests and leave the others to a typed app.
+pub fn handle(router: http.Router, method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response needs { http.App } {
+    if body.len > (max_body(router, head, target, body.len) ?? body.len) { return moskito.net.Response { status: 413 } }
+    let end = std.bytes.find_byte(head, method.len + 1, head.len, 32)
+    // The target of a URL without a path is "/", which is not in the head.
+    let path = if target.len == 1 && head[end-1] != target[0] { end } else { end - target.len }
+    let rx = std.bytes.Bytes.with_capacity(head.len + body.len)
+    rx.push_bytes(head)
+    rx.push_bytes(body)
+    respond(router, mut rx, moskito.net.Parts { start: 0, end: rx.len(), method: method.len, path, target: end, head: head.len })
+}
+
+priv layer Routes(router: http.Router, most: u64): moskito.net.Handler needs { http.App } {
+    fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
+        moskito.handle(router, method, target, head, body)
+    }
+    fn plan(_method: [u8], target: [u8], head: [u8], body: bool) -> moskito.net.Plan {
+        .Buffer { most: if body { max_body(router, head, target, most) } else { .None } }
+    }
+    fn answer(mut rx: std.bytes.Bytes, mut spare: std.bytes.Bytes, p: moskito.net.Parts) -> moskito.net.Response {
+        if p.start == 0 && p.end == rx.len() { return respond(router, mut rx, p) }
+        // Other requests share the buffer, and a handler may do with its own as it likes.
+        spare.clear()
+        spare.push_bytes(rx.view_range(p.start, p.end))
+        respond(router, mut spare, p)
+    }
+}
+
+/// The body limit of the matching route, if it has its own. Only an explicit `max_body` or `.Buffer`
+/// may exceed `most`.
+priv fn max_body(router: http.Router, head: [u8], target: [u8], most: u64) -> Option<u64> {
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let after = 0u64
+    let Ok(m) = try http.parse_method(head, head.len, mut after) else { return .None }
+    let .Found { policy, .. } = router.match_target_bytes(m, target, mut spans) else { return .None }
+    let own = policy.effective_max_body()
+    if policy.max_body is .Some(_) || policy.body_plan is .Buffer { .. } { return own }
+    if own is .Some(n) { .Some(std.num.min(n, most)) } else { .None }
+}
+
+/// Runs the app on the request that is all of `rx`, and leaves the buffer there for the next one.
+priv fn respond(router: http.Router, mut rx: std.bytes.Bytes, p: moskito.net.Parts) -> moskito.net.Response needs { http.App } {
+    let size = p.end - p.start
+    let head = match try request_head(rx.view_range(0, p.head), p, size - p.head) {
+        .Ok(value) => value,
+        .Err(e) => return moskito.net.Response { status: e.status },
+    }
+    {
+        let path = http.path_bytes(rx.view_of(), head)
+        if path.len == 1 && path[0] == 42 {
+            return moskito.net.Response { status: 204, content_type: "", lines: "Allow: ${std.bytes.to_str(router.options_allow()) ?? ""}\r\n" }
         }
-        provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None, Lane(work, options.max_in_flight), Offload(contract, router) } {
-            try { server.run_on_signals(signals)? } catch {
-                std.sys.IoError { path, kind } => { io_error = .Some(std.sys.IoError { path, kind }) },
-                e => { conflict = .Some(e) },
-            }
-        }
-        std.sync.Channel.close(work)
-        for t in move workers { t.join_ok() }
-    }
-    std.sync.Channel.close_drain(move work) { move w => w.cancel() }
-    if io_error is .Some(e) { fail e }
-    if conflict is .Some(e) { fail e }
-}
-
-priv fn run_requests(work: std.sync.Channel<Work>, router: http.Router) needs { http.App } {
-    loop {
-        let next = try work.recv()
-        match move next {
-            .Ok(w) => {
-                let Work { job, req } = move w
-                let _ = job.complete(http.Outcome.Reply(http.dispatch(router, mut req)))
-            },
-            .Err(_) => break,
-        }
-    }
-}
-
-priv fn Work.cancel(move w: Work) {
-    let Work { job, .. } = move w
-    job.cancel()
-}
-
-/// Declares the contract's routes with their own limits, to be run by workers. Only requests that
-/// match none are answered on the I/O thread: 404 or 405.
-priv layer Offload(contract: http.ApiContract, router: http.Router): http.Exchange needs { http.App } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for i in 0..contract.endpoints.len() {
-            let ep = contract.endpoints[i].clone()
-            b.add(ep.method, ep.path, i.to_u32(), http.RoutePolicy {
-                route_kind: ep.route_kind,
-                encoding: ep.encoding,
-                body_plan: .Worker { max_bytes: ep.body_plan.effective_max_body(ep.max_body) },
-            })?
-        }
-    }
-
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(http.dispatch(router, mut req))
-    }
-}
-
-/// Replaces the queue, dropping the old one outside the lock.
-priv fn swap_queue(done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>, move next: Option<http.OffloadQueue<http.Outcome>>) {
-    let old = done.with({ mut d => std.mem.replace(mut d, std.mem.replace(mut next, .None)) })
-    drop_queue(move old)
-    drop_queue(move next)
-}
-
-priv fn close_queue(move done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>) { drop_queue(std.sync.Mutex.into_inner(move done)) }
-
-priv fn drop_queue(move queue: Option<http.OffloadQueue<http.Outcome>>) {
-    match move queue {
-        .Some(q) => { q.close(); q.release() },
-        .None => (),
-    }
-}
-
-/// Connects Blood's server to the work channel.
-priv layer Lane(work: std.sync.Channel<Work>, max_in_flight: u64): http.WorkerLane {
-    let done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>> = std.sync.Mutex.new<Option<http.OffloadQueue<http.Outcome>>>(.None)
-    defer close_queue(move done)
-
-    fn is_active() -> bool { true }
-    fn is_closed() -> bool { work.is_closed() }
-    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
-    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool {
-        swap_queue(done, .Some(http.OffloadQueue.with_wake<http.Outcome>(http.OffloadOptions { max_in_flight }, move wake)))
-        true
-    }
-    fn release_reactor(_id: u64) { swap_queue(done, .None) }
-    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        let refused = http.Overloaded { in_flight: 0, max_in_flight, retry_after_secs: .None }
-        let admitted: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = done.with({
-            mut d => if d is .Some(q) { try q.try_submit(conn) } else { Result<http.OffloadJob<http.Outcome>, http.Overloaded>.Err(refused) }
-        })
-        match move admitted {
-            .Ok(job) => match work.try_send(Work { job, req }) {
-                .Ok(_) => .Ok(()),
-                .Err(e) => match move e {
-                    .Full { item } | .Closed { item } => {
-                        let Work { job, req: unsent } = move item
-                        job.cancel()
-                        .Err((refused, move unsent))
-                    },
-                },
-            },
-            .Err(o) => .Err((o, move req)),
+        // The router takes a broken escape for a path that does not exist.
+        if std.bytes.find_byte(path, 0, path.len, 37) < path.len {
+            let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+            if router.match_target_bytes(head.method, path, mut spans) is .BadTarget { return moskito.net.Response { status: 400 } }
         }
     }
-    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        done.with({ mut d => if d is .Some(q) { q.drain_wake(); q.drain_into(mut out) } else { 0 } })
+    let req = http.Request.from_wire(http.WireRequest {
+        head, body: std.bytes.Span { off: p.head.to_u32(), len: (size - p.head).to_u32() },
+    }, std.mem.replace(mut rx, std.bytes.Bytes.new()))
+    let response = http.dispatch(router, mut req)
+    rx = http.Request.into_rx(move req)
+    convert(move response)
+}
+
+/// Describes a head that moskito.net has already checked, without reading its fields again.
+priv fn request_head(head: [u8], p: moskito.net.Parts, body: u64) -> http.RequestHead fails { http.Rejected } {
+    let from = 0u64
+    let method = http.parse_method(head, p.target, mut from)?
+    if method is .Trace && body > 0 { fail http.Rejected { status: 400, at: 0 } }
+    // The target is followed by " HTTP/1.1" and a line end.
+    let fields = p.target + 11
+    // Of a whole URL, "scheme://" comes before the authority.
+    let host = if p.path == from { from } else { std.bytes.find_byte(head, from, p.path, 58) + 3 }
+    http.RequestHead {
+        method,
+        target: std.bytes.Span { off: from.to_u32(), len: (p.target - from).to_u32() },
+        path_len: (std.bytes.find_byte(head, p.path, p.target, 63) - from).to_u32(),
+        minor: head[fields-3] - 48,
+        headers: std.bytes.Span { off: fields.to_u32(), len: (head.len - 2 - fields).to_u32() },
+        header_count: 0, content_length: body, chunked: false, keep_alive: true,
+        authority: if host == p.path { std.bytes.Span { off: 0, len: 0 } } else { std.bytes.Span { off: host.to_u32(), len: (p.path - host).to_u32() } },
     }
-    fn in_flight() -> u64 { done.with({ mut d => if d is .Some(q) { q.in_flight() } else { 0 } }) }
+}
+
+priv fn convert(move response: http.Response) -> moskito.net.Response {
+    let http.Response { status, content_type, headers, body } = move response
+    let untyped = content_type.is_empty() && !(body is .Empty) && status != 204 && status != 205 && status != 304
+    moskito.net.Response {
+        status, content_type: if untyped { "text/plain; charset=utf-8" } else { move content_type }, lines: move headers,
+        body: match move body { .Text(s) => .Text(move s), .Bytes(b) => .Bytes(move b), .Empty => .Text(""), .SizedEmpty(n) => .Sized(n) },
+    }
 }

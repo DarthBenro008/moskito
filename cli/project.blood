@@ -4,7 +4,8 @@ const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
-    for file in ["moskito/package", "moskito/moskito", "moskito/serve", "web/package", "web/web", "web/guard"] {
+    for file in ["moskito/package", "moskito/moskito", "moskito/serve", "moskito/jobs", "moskito/poll", "moskito/request",
+        "moskito/response", "moskito/ring", "moskito/server", "moskito/stream", "web/package", "web/web", "web/guard"] {
         p.add("$name/vendor/$file.blood", read("$root/packages/$file.blood")?)
     }
     // The copied source is MIT licensed, so its notice travels with it.
@@ -146,7 +147,7 @@ pub fn web() -> moskito.web.Options { .{} }
 fn serve(port: u16) needs { std.sys.Host, std.tasks.Tasks$needs_db } fails { std.sys.IoError, http.RouteConflict$errors } {
     ${setup}provide {
         moskito.web.Log.Stderr, moskito.web.Ids, App, moskito.StrictParams(Root.Http.contract()), moskito.web.Stack(web())
-    } { moskito.serve(port, Root.Http.contract(), .{})? }
+    } { moskito.serve(port, .{})? }
 }
 
 test \"health\" {

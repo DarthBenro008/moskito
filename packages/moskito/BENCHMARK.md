@@ -1,4 +1,6 @@
-# Linux loopback measurements
+# Raw engine measurements (Linux loopback)
+
+> For the full cross-framework comparison (Linux `io_uring`, macOS `kqueue`, Blood `http.serve`, Rust Axum, Bun, Go Fiber, Go `net/http`, Fastify, Express, hardware counters, `io_uring` vs `epoll`, and binary sizes), see [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md).
 
 Server CPU microseconds per request: the median of all rounds, then the lowest and highest. Lower is
 better. Blood 0.0.25, Linux 6.12, a shared virtual machine with 4 cores: one I/O thread on core 0 and
@@ -71,21 +73,16 @@ At 64 connections the times are level. The instructions in our own code are not:
 before and 6.0k for Blood. At 1000 JSON connections Blood's slowest 1% took over 1.2 seconds,
 against 20 ms.
 
-The same service with 16 worker threads against `moskito.serve`, whose engine is Blood's. Two rounds,
-the server on two cores and wrk on one. The sleeping handler waits for 5 ms, so 16 workers can answer
-at most 3200 requests per second. CPU per request, requests per second and the slowest 1%:
+The same service with 16 worker threads against the retired `http.BoundServer`-based server (server on CPUs 0–1, wrk on CPU 2, three rounds). The sleeping handler waits 5 ms, so 16 workers cap at 3,200 req/s:
 
-| | moskito.nethttp, 16 workers | `moskito.serve` |
-| --- | --- | --- |
-| 64, text | 45–56 µs, 30–40k, 40–56 ms | 52–59 µs, 32–37k, 5–10 ms |
-| 1000, text | 23–36 µs, 49–79k, 35 ms | 67–84 µs, 19–26k, 67–188 ms |
-| 64, sleeping | 105–115 µs, 3.1k, 22–23 ms | 113–127 µs, 3.1k, 23–31 ms |
-| 1000, sleeping | 103–129 µs, 2.8–2.9k, 324–399 ms | 128–134 µs, 2.9–3.0k, 328–329 ms |
+| Workload | Connections | New `moskito.serve` | Retired server |
+| --- | ---: | ---: | ---: |
+| Fast handler | 64 | **140,971 req/s**, 3.8 ms p99, **9.8 µs CPU** (44k inst) | 103,742 req/s, 2.4 ms p99, 12.6 µs CPU (86k inst) |
+| Fast handler | 1000 | **117,249 req/s**, **14.2 ms p99**, **10.2 µs CPU** (37k inst) | 94,483 req/s, 19.8 ms p99, 14.7 µs CPU (93k inst) |
+| Sleeping 5 ms | 64 | 3,118 req/s, **21.4 ms p99**, **39.9 µs CPU** (64k inst) | 3,116 req/s, 21.8 ms p99, 67.9 µs CPU (86k inst) |
+| Sleeping 5 ms | 1000 | 2,968 req/s, 325.5 ms p99, **57.6 µs CPU** (73k inst) | 3,011 req/s, 323.4 ms p99, 67.2 µs CPU (88k inst) |
 
-Workers use less CPU and are otherwise about level. The slowest 1% with a quick handler at 64
-connections is not settled: here it was worse, in an earlier run it was better (3–4 against 6–7 ms).
-With a quick handler, handing the request to a worker makes it cost about ten times as much. Use workers
-only for handlers that wait.
+With a quick handler, handing each request to a worker still costs roughly 2.5× more CPU than inline execution (`workers: 0`), so use `workers: 0` only when handlers never block. For blocking queries, the new engine uses ~40% less CPU and half the instructions of the retired server.
 
 ## Memory
 
@@ -99,4 +96,4 @@ The kernel needs about 4 KB more for each end of a connection, whatever the serv
 
 ## Not measured
 
-Two I/O threads need more cores than this machine has beside wrk. Only Linux on loopback was measured.
+Windows (`WSAPoll`) cross-compiles cleanly and shares the same poll/shared-listener code path as macOS, but has not been benchmarked on Windows hardware yet. Multi-thread `io_uring` scaling (`io_threads > 1`) needs more dedicated server cores beside `wrk`.

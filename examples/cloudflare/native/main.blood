@@ -21,7 +21,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, sql.Error } {
                 moskito.StrictParams(worker.app.Demo.Http.contract()),
                 moskito.web.Stack(.{}),
             } {
-                moskito.serve(port, worker.app.Demo.Http.contract(), .{})?
+                moskito.serve(port, .{})?
             }
         }
         0u8

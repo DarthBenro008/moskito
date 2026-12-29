@@ -30,7 +30,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, moskito.web.Log.Stderr, moskito.web.Ids,
         Hello.Live, Hello.Http.App, moskito.StrictParams(Hello.Http.contract()), moskito.web.Stack(.{})
-    } { moskito.serve(8080, Hello.Http.contract(), .{})? }
+    } { moskito.serve(8080, .{})? }
 }
 EOF
 blood pkg add http --caps $http >/dev/null
@@ -41,6 +41,5 @@ add moskito moskito $http
 add web moskito.web $http,Stdio
 add db moskito.db Clock,Stdio
 add work moskito.work Process,Scheduler
-add net moskito.net Clock,Net,Process,Scheduler
 blood check
 echo "package smoke passed"

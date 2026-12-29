@@ -3,8 +3,6 @@ Package {
     entry: "bench.main"
     deps: [
         Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }
-        Dep { name: "moskito.nethttp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

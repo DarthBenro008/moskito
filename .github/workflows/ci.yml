@@ -18,7 +18,7 @@ jobs:
           - blood check && blood lint
           - blood test
           - examples/posts/smoke.sh && examples/jobs/smoke.sh && examples/hello/smoke.sh && examples/auth/smoke.sh && examples/parallel/smoke.sh && examples/live/smoke.sh
-          - python3 packages/net/live.py
+          - python3 packages/moskito/live.py
           - cli/tests/new.sh
           - DATABASE_URL=postgres://postgres:moskito@127.0.0.1:55432/moskito_test cli/tests/new.sh
           - cli/tests/new.sh none
@@ -42,6 +42,20 @@ jobs:
       - run: blood pkg fetch
       - run: PGPASSWORD=moskito createdb -h 127.0.0.1 -p 55432 -U postgres moskito_db_test
       - run: ${{ matrix.run }}
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o /tmp/blood.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/blood.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check && blood lint
+      - run: blood test --skip-tag postgres
+      - run: python3 packages/moskito/live.py
   cloudflare:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

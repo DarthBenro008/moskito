@@ -6,7 +6,7 @@ priv const FIRST: u64 = 4
 
 // 0 = accept, 1 = timer, 2 = cancellation acknowledgement, 3 = finished work. Each socket owns one
 // receive and at most one send. Only their terminal CQEs allow descriptor reuse.
-priv fn progress(mut r: std.sys.Uring, mut c: Conn, id: u64) -> bool needs { std.sys.Net } {
+priv fn progress(mut r: std.sys.Uring, mut c: Conn, id: u64, mut line: std.VecDeque<u64>) -> bool needs { std.sys.Net } {
     if finished(c) {
         if !c.cancelled {
             if c.reading { let _ = r.push_cancel_recv(id, 2) }
@@ -32,7 +32,7 @@ priv fn progress(mut r: std.sys.Uring, mut c: Conn, id: u64) -> bool needs { std
             let buf = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
             match r.push_send(fd, move buf, c.offset, id) {
                 .Queued => c.sending = true,
-                .Full { buf: b } => c.tx = move b,
+                .Full { buf: b } => { c.tx = move b ; c.starved = true ; line.push_back(id - FIRST) },
                 .Empty { .. } => c.abort = true,
             }
         }
@@ -81,12 +81,18 @@ priv fn room(mut r: std.sys.Uring) fails { std.sys.IoError } {
     }
 }
 
-priv fn run_ring(move r: std.sys.Uring, listener: std.sys.NativeSocketFd, move l: Loop, shared: Shared)
+/// Starts accepting once more. Blood 0.0.25 exposes only single-shot accept.
+priv fn push_accept(mut r: std.sys.Uring, listener: i32) -> bool needs { std.sys.Net } {
+    if listener < 0 { return false }
+    let f = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move f) }
+    if std.sys.Net.native_fd(f) is .Some(fd) { r.push_accept(fd, 0) } else { false }
+}
+
+priv fn run_ring(move r: std.sys.Uring, mut listener: i32, move l: Loop, shared: Shared)
     needs { Handler, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     defer cleanup(move l)
     defer r.close()
-    // Accepted sockets inherit this.
-    r.tune_tcp(listener)
     let next_tick = 0u64
     let timer = false
     let accepting = 0u64
@@ -95,19 +101,27 @@ priv fn run_ring(move r: std.sys.Uring, listener: std.sys.NativeSocketFd, move l
     let line: std.VecDeque<u64> = std.VecDeque.new<u64>()
     loop {
         room(mut r)?
-        // Blood 0.0.25 exposes only single-shot accept.
-        while accepting < 64 && !exhausted && l.env.drain == 0 && r.push_accept(listener, 0) { accepting += 1 }
+        while accepting < 64 && !exhausted && l.env.drain == 0 && push_accept(mut r, listener) { accepting += 1 }
+        room(mut r)?
         if !listening { listening = await_wake(mut r, l.env.out.wake) }
-        if !timer { timer = r.push_timeout(TICK, 1) }
         // These take their buffers before any other socket is looked at.
         for _ in 0..BUFFERS {
             let .Some(i) = line.pop_front() else { break }
             if !l.slots[i].starved { continue }
             l.slots[i].starved = false
             room(mut r)?
-            if progress(mut r, mut l.slots[i], i + FIRST) { release(mut l, i, shared) }
+            if progress(mut r, mut l.slots[i], i + FIRST, mut line) { release(mut l, i, shared) }
         }
-        if r.submit_and_wait(1) < 0 { fail std.sys.io(.Other { code: 5 }, "ring wait") }
+        // Blood's timeout completes after any other CQE, so skip it while flushing queued inline sends.
+        let flush = l.env.cfg.workers == 0 && r.sq_pending_count() != 0 && r.send_inflight() != 0
+        if !flush && !timer {
+            room(mut r)?
+            timer = r.push_timeout(TICK, 1)
+        }
+        let waited = r.submit_and_wait(if flush { 0 } else { 1 })
+        if waited < 0 && (waited != -std.os.EINTR || std.tasks.scope_cancelled()) {
+            fail std.sys.io(.Other { code: -waited }, "ring wait")
+        }
         l.env.now = std.sys.Clock.now() / 1000000
         if l.env.now >= next_tick {
             next_tick = l.env.now + TICK / 1000000
@@ -119,7 +133,7 @@ priv fn run_ring(move r: std.sys.Uring, listener: std.sys.NativeSocketFd, move l
                     if !overdue(mut l, i) { continue }
                     l.slots[i].abort = true
                     room(mut r)?
-                    if progress(mut r, mut l.slots[i], i + FIRST) { release(mut l, i, shared) }
+                    if progress(mut r, mut l.slots[i], i + FIRST, mut line) { release(mut l, i, shared) }
                 }
             }
         }
@@ -136,23 +150,24 @@ priv fn run_ring(move r: std.sys.Uring, listener: std.sys.NativeSocketFd, move l
                 while l.env.done.try_recv() is .Ok(n) {
                     let .Some(i) = heed(mut l, shared, move n) else { continue }
                     room(mut r)?
-                    if progress(mut r, mut l.slots[i], i + FIRST) { release(mut l, i, shared) }
+                    if progress(mut r, mut l.slots[i], i + FIRST, mut line) { release(mut l, i, shared) }
                 }
                 continue
             }
             if e.user_data == 0 {
                 accepting -= 1
                 if e.res >= 0 {
-                    if add(mut l, e.res, shared) is .Some(i) { let _ = progress(mut r, mut l.slots[i], i + FIRST) }
-                } else { exhausted = true } // Out of descriptors, most likely. Retry at the next tick.
+                    if add(mut l, e.res, shared) is .Some(i) { let _ = progress(mut r, mut l.slots[i], i + FIRST, mut line) }
+                } else if scarce(-e.res) { exhausted = true } // Retry at the next tick.
                 continue
             }
             let i = e.user_data - FIRST
             complete(mut r, mut l.slots[i], e, mut l.env, shared)
-            if progress(mut r, mut l.slots[i], e.user_data) { release(mut l, i, shared) }
+            if progress(mut r, mut l.slots[i], e.user_data, mut line) { release(mut l, i, shared) }
             else if e.res == -std.os.ENOBUFS && l.slots[i].starved { line.push_back(i) }
         }
         r.commit_cq()
+        if l.env.drain != 0 && accepting == 0 { hang_up(mut listener) }
         if l.env.drain != 0 && l.slots.len() == l.free.len() { break }
     }
 }

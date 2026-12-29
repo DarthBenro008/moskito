@@ -156,7 +156,7 @@ moskito/  web/  db/    framework source, until Moskito is published
 
 **Cloudflare Workers.** The same typed application also compiles to WebAssembly and runs on Workers, with Durable Object SQLite as its database. This stays an optional package. PostgreSQL, threads and background work are not available there.
 
-**HTTP engine.** Applications run on Blood’s `http` server by default. `moskito.net` is our own engine for workloads that need more connections or lower CPU per request. It becomes the default only if it is at least as good with blocking handlers, and supports TLS.
+**HTTP engine.** `moskito.serve` runs applications on our own engine, `moskito.net`, and hands requests to worker threads so that handlers may block. TLS is still missing and belongs in a proxy until then.
 
 **Outside the initial scope** are a full ORM, hosted deployment platform, template engine and autonomous production changes. Production readiness requires separate operational and security review.
 

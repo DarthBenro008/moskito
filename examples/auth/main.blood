@@ -76,7 +76,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
                 moskito.web.Log.Stderr, moskito.web.Ids,
                 Auth.Tokens(settings.member.clone(), settings.admin.clone()),
                 Api.Live, Api.Http.App, moskito.web.Guard(contract, []), moskito.web.Stack(.{})
-            } { moskito.serve(settings.port, contract, .{})? }
+            } { moskito.serve(settings.port, .{})? }
             0
         } catch {
             // Names every missing setting, never a value.

@@ -10,7 +10,7 @@ Run these from the repository root. Where a smoke script exists, `examples/<name
 | [jobs](jobs/main.blood) | Background threads fed by typed messages, overload and clean shutdown | `blood run jobs.main`, port 8080 |
 | [parallel](parallel/main.blood) | One request on several threads, with a deadline and partial results | `blood run parallel.main` (`PORT`) |
 | [live](live/main.blood) | Server-sent events to many clients beside typed routes | `blood run live.main` (`PORT`) |
-| [engine](engine/main.blood) | The `moskito.net` server without a typed app | `blood run engine.main`, port 9204 |
+| [engine](engine/main.blood) | The HTTP engine without a typed app | `blood run engine.main`, port 9204 |
 | [cloudflare](cloudflare/README.md) | One application on Cloudflare Workers and as a native server | `blood run worker.native.main`, or `npm run dev` in `examples/cloudflare` |
 
 `(PORT)` means the port is 8080 unless the `PORT` environment variable says otherwise.

@@ -60,7 +60,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             moskito.work.run<moskito.work.Ask<u64, u64>, ()>(2, 16, |move job: moskito.work.Ask<u64, u64>| {
                 moskito.work.answer(move job, count_primes)
             }, |counts: std.sync.Sink<moskito.work.Ask<u64, u64>>| {
-                provide { Jobs.Queued(emails, counts), Jobs.Http.App } { moskito.serve(8080, Jobs.Http.contract(), .{})? }
+                provide { Jobs.Queued(emails, counts), Jobs.Http.App } { moskito.serve(8080, .{})? }
             })
         })
     }

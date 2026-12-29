@@ -2,8 +2,7 @@ Package {
     name: "live"
     entry: "live.main"
     deps: [
-        Dep { name: "moskito.net", caps: [.Clock, .Net, .Process, .Scheduler] }
-        Dep { name: "moskito.nethttp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "moskito", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "moskito.work", caps: [.Process, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

@@ -1,5 +1,6 @@
-/// The route that every server in this folder answers. `bench net <port>` uses the io_uring engine
-/// of `moskito.net`, and `bench serve <port>` the default server.
+/// The route that every server in this folder answers. `bench net <port>` runs handlers on
+/// the I/O thread, `bench serve <port>` on 16 workers (the default), and `bench blood <port>`
+/// uses Blood's own `http.serve`.
 namespace bench
 
 @derive(std.Json)
@@ -18,8 +19,12 @@ layer Posts.Fixed: Posts {
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks, Posts.Fixed, Posts.Http.App } {
         let args = std.os.args()
+        let mode = args.get_cloned(0) ?? "serve"
         let port = (std.num.parse_u64(args.get_cloned(1) ?? "") ?? 9200).to_u16()
-        if args.get_cloned(0) == .Some("net") { moskito.nethttp.serve(std.sys.SocketAddr.localhost(port))? }
-        else { moskito.serve(port, Posts.Http.contract(), .{})? }
+        match mode {
+            "blood" => http.serve(port)?,
+            "net" => moskito.serve(port, .{ workers: 0 })?,
+            _ => moskito.serve(port, .{})?,
+        }
     }
 }

@@ -41,11 +41,12 @@ pub fn Exchange.start(mut x: Exchange, r: Response, length: Option<u64> = .None)
     x.started = true
     let start = start_lines(std.time.Timestamp { ns: x.to.wake.with(|w: Wake| { w.second.load(.Relaxed) }) * 1000000000 })
     let out = std.bytes.Bytes.new()
+    let h = x.head
     if !valid(r) {
         x.shut = true
-        write_response(mut out, start.view_of(), x.head, Response { status: 500 })
+        write_response(mut out, start.view_of(), mut h, Response { status: 500 })
     } else {
-        write_head(mut out, start.view_of(), x.head, r, length)
+        write_head(mut out, start.view_of(), mut h, r, length)
         x.shut = x.head.bodyless || empty(r.status)
         if !x.shut {
             if length is .Some(n) { x.sized = true ; x.left = n }
@@ -78,7 +79,7 @@ pub fn Exchange.finish(move x: Exchange) {
 
 /// Sends a whole reply.
 pub fn Exchange.reply(move x: Exchange, r: Response) {
-    x.start(r, .Some(content(r).len)) ?? ()
+    x.start(r, .Some(size(r))) ?? ()
     x.finish()
 }
 

@@ -19,7 +19,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, moskito.web.Log.Stderr, moskito.web.Ids,
         Greetings.Live, Greetings.Http.App, moskito.StrictParams(contract), moskito.web.Stack(.{})
-    } { moskito.serve(8080, contract, .{})? }
+    } { moskito.serve(8080, .{})? }
 }
 
 test "a typed client calls the route without a network" {

@@ -44,7 +44,7 @@ layer Feed.Live(events: std.sync.Sink<Event>, count: std.sync.Atomic<u64>): Feed
 /// Streams `/events`. Everything else goes to the typed routes.
 layer Streams(router: http.Router, events: std.sync.Sink<Event>): moskito.net.Handler needs { http.App } {
     fn handle(method: [u8], target: [u8], head: [u8], body: [u8]) -> moskito.net.Response {
-        moskito.nethttp.handle(router, method, target, head, body)
+        moskito.handle(router, method, target, head, body)
     }
     fn streams(method: [u8], target: [u8], _head: [u8]) -> bool {
         std.bytes.eq(method, "GET") && std.bytes.eq(target, "/events")

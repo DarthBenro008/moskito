@@ -78,6 +78,6 @@ layer Shop.Simulated: Shop needs { std.tasks.Tasks } {
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks, Shop.Simulated, Quotes.Live, Quotes.Http.App } {
         let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 8080
-        moskito.serve(port.to_u16(), Quotes.Http.contract(), .{})?
+        moskito.serve(port.to_u16(), .{})?
     }
 }

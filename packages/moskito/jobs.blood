@@ -12,8 +12,9 @@ priv struct Work {
 /// What a worker does next.
 priv linear enum Job { Call { work: Work, to: Outbox }, Stream { head: std.bytes.Bytes, io: Exchange } }
 
-/// What a reactor hears from other threads. `Look` means that a streamed request can go on.
-priv enum Note { Answer { work: Work }, Look { id: u64 } }
+/// What a reactor hears from other threads. `Look` means that a streamed request can go on, and
+/// `Accept` brings a new connection from the reactor that has the listener.
+priv enum Note { Answer { work: Work }, Look { id: u64 }, Accept { fd: i32 } }
 
 priv enum Bell { Ring { u: std.sync.Shared<std.sys.UringWake> }, Poll { p: std.sys.Waker } }
 
@@ -93,18 +94,22 @@ priv fn hand_off(mut c: Conn, e: Env, jobs: std.sync.Channel<Job>, id: u64, used
 
 /// Runs handlers until the queue is closed and empty.
 priv fn worker(jobs: std.sync.Channel<Job>) needs { Handler } {
+    let spare = std.bytes.Bytes.new()
     loop {
         match move (try jobs.recv()) {
             .Ok(job) => match move job {
                 .Call { work, to } => {
-                    work.response = call(work.rx.view_of(), work.decoder, work.used)
+                    let at = 0u64
+                    work.response = call(mut work.rx, mut work.decoder, mut at, work.used, mut spare)
+                    work.used = at
+                    if spare.cap() > 2 * BATCH { spare = std.bytes.Bytes.new() }
                     post(to, .Answer { work })
                     drop_outbox(move to)
                 },
                 .Stream { head, io } => {
                     let h = io.head
                     let s = head.view_of()
-                    Handler.stream(s[0..h.method], s[h.method+1..h.target], s, move io)
+                    Handler.stream(s[0..h.method], target(s, h.path, h.target), s, move io)
                 },
             },
             .Err(_) => break,
@@ -112,7 +117,14 @@ priv fn worker(jobs: std.sync.Channel<Job>) needs { Handler } {
     }
 }
 
-priv fn call(s: [u8], d: Decoder, used: u64) -> Response needs { Handler } {
-    Handler.handle(s[0..d.head.method], s[d.head.method+1..d.head.target], s[0..d.head.end],
-        if d.head.chunked { d.decoded.view_of() } else { s[d.head.end..used] })
+/// Answers the request of `used` bytes at `rx[at..]` and moves `at` past it.
+priv fn call(mut rx: std.bytes.Bytes, mut d: Decoder, mut at: u64, used: u64, mut spare: std.bytes.Bytes) -> Response needs { Handler } {
+    let h = d.head
+    let p = Parts { start: at, end: at + used, method: h.method, path: h.path, target: h.target, head: h.end }
+    at = p.end
+    if h.chunked { return Handler.answer(mut d.decoded, mut spare, Parts { start: 0, end: d.decoded.len(), ..p }) }
+    let whole = p.start == 0 && p.end == rx.len()
+    let r = Handler.answer(mut rx, mut spare, p)
+    if whole { rx.clear() ; at = 0 }
+    r
 }

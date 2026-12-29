@@ -5,7 +5,7 @@
 /// provide {
 ///     moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
 ///     moskito.StrictParams(contract), moskito.web.Stack(.{})
-/// } { moskito.serve(8080, contract, .{})? }
+/// } { moskito.serve(8080, .{})? }
 /// ```
 namespace moskito.web
 

@@ -7,11 +7,11 @@ pub struct Limits {
     body: u64 = 1048576,
 }
 
-/// `method` and `target` are end offsets and stay 0 until the request line has been read. `end` stays
-/// 0 until the whole head has. Offsets survive relocation of the receive buffer.
+/// `method` and `target` are end offsets and stay 0 until the request line has been read, and `path` is
+/// where the path starts. `end` stays 0 until the whole head has been read. Offsets survive relocation of the receive buffer.
 @derive(Copy)
 priv struct Head {
-    method: u64 = 0, target: u64 = 0, end: u64 = 0, length: u64 = 0,
+    method: u64 = 0, path: u64 = 0, target: u64 = 0, end: u64 = 0, length: u64 = 0,
     old: bool = false, close: bool = false, keep: bool = false, expect: bool = false,
     chunked: bool = false, sized: bool = false, host: bool = false, bodyless: bool = false,
 }
@@ -25,7 +25,10 @@ priv struct Decoder {
     trailers: bool = false,
     /// The one empty line allowed before a request has been skipped.
     blank: bool = false,
+    /// The head and what has arrived of a chunked body, or only the latter if it is streamed.
     decoded: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The most bytes that the body, or `decoded`, may have.
+    most: u64 = 0,
     /// The part of the current chunk, with its line end, or of a streamed body that is still to come.
     left: u64 = 0,
     /// Bytes spent on chunk framing.
@@ -110,12 +113,35 @@ priv fn request_line(mut h: Head, s: [u8], limits: Limits) fails { Bad } {
     let t = std.bytes.find_byte(s, m + 1, s.len, 32)
     if t - m - 1 > limits.target { fail Bad { status: 414 } }
     if t + 9 != s.len || t == m + 1 || !std.bytes.eq(s[t+1..t+8], "HTTP/1.") || (s[t+8] != 48 && s[t+8] != 49) { fail Bad {} }
-    if s[m+1] != 47 && !(std.bytes.eq(s[0..m], "OPTIONS") && std.bytes.eq(s[m+1..t], "*")) { fail Bad {} }
+    let star = std.bytes.eq(s[0..m], "OPTIONS") && std.bytes.eq(s[m+1..t], "*")
+    h.path = if star { m + 1 } else { path_start(s, m + 1, t)? }
     for b in s[m+1..t] { if b <= 32 || b >= 127 || b == 35 { fail Bad {} } }
     h.method = m
     h.target = t
     h.old = s[t+8] == 48
     h.bodyless = std.bytes.eq(s[0..m], "HEAD")
+}
+
+/// Where the path of the target `s[from..to]` starts. A client may send the whole URL (RFC 9112 section
+/// 3.2.2). If that has no path, this is where its query starts, or `to`.
+priv fn path_start(s: [u8], from: u64, to: u64) -> u64 fails { Bad } {
+    if s[from] == 47 { return from }
+    let host = std.bytes.find_byte(s, from, to, 58) + 3
+    if host > to || !(same(s[from..host], "http://") || same(s[from..host], "https://")) { fail Bad {} }
+    let path = std.bytes.find_byte2(s, host, to, 47, 63)
+    if !http.is_valid_host(s[host..path]) { fail Bad {} }
+    path
+}
+
+/// Whether the comma-separated list `s` has `word`.
+priv fn lists(s: [u8], word: str) -> bool {
+    let a = 0u64
+    while a < s.len {
+        let z = std.bytes.find_byte(s, a, s.len, 44)
+        if same(std.bytes.trim_ascii(s[a..z]), word) { return true }
+        a = z + 1
+    }
+    false
 }
 
 priv fn header(mut h: Head, s: [u8]) fails { Bad } {
@@ -139,14 +165,8 @@ priv fn header(mut h: Head, s: [u8]) fails { Bad } {
         if h.sized || h.chunked || h.old || !same(value, "chunked") { fail Bad {} }
         h.chunked = true
     } else if same(key, "Connection") {
-        let a = 0u64
-        while a < value.len {
-            let z = std.bytes.find_byte(value, a, value.len, 44)
-            let part = std.bytes.trim_ascii(value[a..z])
-            if same(part, "close") { h.close = true }
-            if same(part, "keep-alive") { h.keep = true }
-            a = z + 1
-        }
+        h.close = h.close || lists(value, "close")
+        h.keep = h.keep || lists(value, "keep-alive")
     } else if same(key, "Expect") {
         if h.old || !same(value, "100-continue") { fail Bad { status: 417 } }
         h.expect = true
@@ -181,9 +201,9 @@ priv fn read_head(mut d: Decoder, s: [u8], limits: Limits) -> bool fails { Bad }
 }
 
 /// Returns the length of the request at the start of `s`, or 0 when more of its body is needed.
-priv fn read_body(mut d: Decoder, s: [u8], limits: Limits) -> u64 fails { Bad } {
-    if d.head.chunked { return if chunks(mut d, s, limits.body, limits.header)? { d.line } else { 0 } }
-    if d.head.length > limits.body { fail Bad { status: 413 } }
+priv fn read_body(mut d: Decoder, s: [u8], framing: u64) -> u64 fails { Bad } {
+    if d.head.chunked { return if chunks(mut d, s, d.most, framing)? { d.line } else { 0 } }
+    if d.head.length > d.most { fail Bad { status: 413 } }
     if s.len - d.head.end < d.head.length { 0 } else { d.head.end + d.head.length }
 }
 

@@ -53,5 +53,5 @@ fn serve(port: u16) needs { std.sys.Host, sql.Db, std.tasks.Tasks } fails { std.
     provide {
         moskito.web.Log.Stderr, moskito.web.Ids, Posts.Sql, Posts.Http.App,
         moskito.StrictParams(Posts.Http.contract()), moskito.web.Stack(.{})
-    } { moskito.serve(port, Posts.Http.contract(), .{})? }
+    } { moskito.serve(port, .{})? }
 }

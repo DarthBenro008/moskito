@@ -28,7 +28,7 @@ test "requests run at the same time and a signal ends the server" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
         provide { std.sys.Signals.Test, Meet.Both, Meet.Http.App } {
             scope {
-                let server = fork { try { serve(48731, Meet.Http.contract(), .{ threads: 2 })?; "stopped" } catch { std.sys.IoError { .. } => "I/O error", e => "routes: $e" } }
+                let server = fork { try { serve(48731, .{ workers: 2 })?; "stopped" } catch { std.sys.IoError { .. } => "I/O error", e => "routes: $e" } }
                 let one = fork { fetch("http://127.0.0.1:48731/meet") }
                 let two = fetch("http://127.0.0.1:48731/meet")
                 let one = one.join_ok()
@@ -37,5 +37,89 @@ test "requests run at the same time and a signal ends the server" {
                 assert server.join_ok() == "stopped"
             }
         }
+    }
+}
+
+@derive(http.Api)
+service Notes {
+    @http.get(path: "/")
+    fn hello() -> str
+    @http.post(path: "/notes", max_body: 4)
+    @http.body(text)
+    fn add(text: str) -> str
+    @http.get(path: "/notes/{id}")
+    fn note(id: str) -> http.Response
+}
+
+layer Notes.Live: Notes {
+    fn hello() -> str { "Hello, World!" }
+    fn add(text: str) -> str { text.clone() }
+    fn note(id: str) -> http.Response { http.Response { status: 200, content_type: "", headers: "", body: .Text(id.clone()) } }
+}
+
+/// Sends the request `text` through the adapter. If `more`, another request shares its buffer.
+fn ask(text: str, more: bool = false) -> moskito.net.Response needs { moskito.net.Handler } fails { std.NotFound } {
+    let s: [u8] = text
+    let from = 0u64
+    let head = http.scan_head(s, mut from)?
+    let method = std.bytes.find_byte(s, 0, head, 32)
+    let target = std.bytes.find_byte(s, method + 1, head, 32)
+    let host = if s[method+1] == 104 { method + 8 } else { method + 1 }
+    let path = if s[host] == 42 { host } else { std.bytes.find_byte2(s, host, target, 47, 63) }
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(s)
+    if more { rx.push_str("GET / HTTP/1.1\r\n") }
+    let spare = std.bytes.Bytes.new()
+    let r = moskito.net.Handler.answer(mut rx, mut spare, moskito.net.Parts { start: 0, end: s.len, method, path, target, head })
+    if more { assert rx.len() == s.len + 16 }
+    // The buffer comes back, so that the next request does not need a new one.
+    if r.status == 200 { assert (if more { spare.cap() } else { rx.cap() }) >= s.len }
+    r
+}
+
+test "the app receives requests in every form" {
+    provide { Notes.Live, Notes.Http.App } {
+        let router = http.compile_app()?
+        provide { Routes(router, 100) } {
+            for more in [false, true] {
+                assert ask("GET / HTTP/1.1\r\nHost: h\r\n\r\n", more)?.body is .Text("Hello, World!")
+                assert ask("GET http://h HTTP/1.1\r\nHost: h\r\n\r\n", more)?.body is .Text("Hello, World!")
+                assert ask("GET http://h?x=1 HTTP/1.1\r\nHost: h\r\n\r\n", more)?.body is .Text("Hello, World!")
+                let r = ask("GET http://h:80/notes/7?x HTTP/1.1\r\nHost: h\r\n\r\n", more)?
+                assert r.body is .Text("7") && r.content_type == "text/plain; charset=utf-8"
+                assert ask("POST /notes HTTP/1.1\r\nHost: h\r\n\r\n\"ab\"", more)?.body is .Text("ab")
+            }
+            let star = ask("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n")?
+            assert star.status == 204 && star.lines.contains("GET") && star.lines.contains("POST")
+            for path in ["/notes/%", "/notes/%4", "/notes/%zz"] { assert ask("GET $path HTTP/1.1\r\nHost: h\r\n\r\n")?.status == 400 }
+            assert ask("GET /notes/%41?% HTTP/1.1\r\nHost: h\r\n\r\n")?.status == 200
+            assert ask("BREWS / HTTP/1.1\r\nHost: h\r\n\r\n")?.status == 501
+        }
+    }
+}
+
+test "a route limits its own body" {
+    provide { Notes.Live, Notes.Http.App } {
+        let router = http.compile_app()?
+        assert max_body(router, "POST /notes HTTP/1.1\r\n", "/notes", 100) == .Some(4)
+        assert max_body(router, "POST /other HTTP/1.1\r\n", "/other", 100) == .None
+        let head = "POST /notes HTTP/1.1\r\nHost: h\r\n\r\n"
+        assert handle(router, "POST", "/notes", head, "\"ab\"").body is .Text("ab")
+        assert handle(router, "POST", "/notes", head, "abcde").status == 413
+        for url in ["http://h", "http://h/", "/"] { assert handle(router, "GET", "/", "GET $url HTTP/1.1\r\nHost: h\r\n\r\n", "").status == 200 }
+    }
+}
+
+test "the head matches what Blood's own parser finds" {
+    for text in ["GET /a/b?x=1&y HTTP/1.1\r\nHost: h\r\nX: y\r\n\r\n", "DELETE / HTTP/1.0\r\n\r\n",
+        "QUERY /? HTTP/1.1\r\nHost: h\r\n\r\n", "GET http://a:8/b?c HTTP/1.1\r\nHost: h\r\n\r\n", "GET https://a?c HTTP/1.1\r\nHost: h\r\n\r\n"] {
+        let head: [u8] = text
+        let theirs = http.parse_head(head, head.len)?
+        let method = std.bytes.find_byte(head, 0, head.len, 32)
+        let target = std.bytes.find_byte(head, method + 1, head.len, 32)
+        let path = if theirs.authority.len == 0 { method + 1 } else { (theirs.authority.off + theirs.authority.len).to_u64() }
+        let ours = request_head(head, moskito.net.Parts { start: 0, end: head.len, method, path, target, head: head.len }, 0)?
+        assert ours.method == theirs.method && ours.target == theirs.target && ours.path_len == theirs.path_len
+        assert ours.minor == theirs.minor && ours.headers == theirs.headers && ours.authority == theirs.authority
     }
 }
