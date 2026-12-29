@@ -103,3 +103,10 @@ test "a streamed body is the same however it arrives" {
         }
     }
 }
+
+test "HTTP/1.0 200 writes its reason phrase" {
+    let out = std.bytes.Bytes.new()
+    let h = Head { old: true, close: true }
+    write_response(mut out, start_lines(std.time.Timestamp { ns: 0 }).view_of(), mut h, Response { body: .Text("ok") })
+    assert std.bytes.starts_with(out.view_of(), "HTTP/1.0 200 OK\r\n")
+}
