@@ -334,3 +334,14 @@ test "a test database is migrated, isolated and leaves nothing on SQLite" {
         }
     }
 }
+
+test "a pending create rename drop plan applies without approval" {
+    provide { std.sys.Host, sql.sqlite.Memory } { provide { ScratchDb } { provide { sql.sqlite.Memory } {
+        let all = [step(1, "CREATE TABLE a(id INTEGER); ALTER TABLE a RENAME TO b; DROP TABLE b;")]
+        let p = plan(all)?
+        assert p.risk is .Safe && [s.risk for s in p.pending[0].statements] == [Risk.Safe, .Safe, .Safe]
+        let (status, text) = output(["plan"], all)?
+        assert status == 0 && text.contains("[safe] DROP TABLE b") && !text.contains("--approve")
+        assert refusal(all, "")? == "applied 1"
+    } } }
+}

@@ -371,8 +371,16 @@ priv fn Judge.action(mut j: Judge, table: str, ts: [Tok], mut f: Finding) {
     if tok(ts, 0).is("RENAME") {
         f.check(ts, 1)
         j.renamed.push(table.clone())
-        j.renamed.push(name_of(ts[ts.len()-1], j.dialect))
         if !j.is_new(table) { f.add(.Destructive, "a rename breaks running code that uses the old name") }
+        if ts.len() == 3 && ts[1].is("TO") && ts[2].is_name() {
+            let dest = name_of(ts[2], j.dialect)
+            if j.is_new(table) {
+                j.fresh.retain { x => x != table }
+                if j.find(dest).is_none() { j.fresh.push(dest.clone()) }
+            }
+            if j.written.contains(table) { j.written.push(dest.clone()) }
+            j.renamed.push(dest)
+        }
     } else if tok(ts, 0).is("DROP") {
         f.check(ts, 1)
         if tok(ts, 1).is("CONSTRAINT") { return f.add(.Caution, "data that the constraint refused becomes possible") }
