@@ -19,7 +19,7 @@ The destination must be new. The CLI locates framework sources through `--moskit
 | `postgres` | `DATABASE_URL` for the app and a disposable `TEST_DATABASE_URL` ending in `_test` for database tests |
 | `none` | HTTP only, persistent resource generation refused |
 
-The app reads settings from the environment or `.env`. Keep the five indented `// moskito:` markers in `app/main.blood` for routes, service dependencies, handlers, migrations and layers. Commit `vendor/` with the workspace, including `vendor/moskito/LICENSE`.
+The app reads settings from the environment or `.env`. Keep the five indented `// moskito:` markers in `app/main.blood` for routes, service dependencies, handlers, migrations and layers. To move `app/`, update `members` in `workspace.blood`. Every command then finds the member that is package `app` and has a `main.blood`. Commit `vendor/` with the workspace, including `vendor/moskito/LICENSE`.
 
 ## generate resource
 

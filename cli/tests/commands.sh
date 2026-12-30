@@ -1,6 +1,6 @@
 #!/bin/sh
-# Uses each everyday command on generated apps. Pass one part to run only that: use, check, review,
-# dev or drivers (which needs no PostgreSQL). Needs python3 and git.
+# Uses each everyday command on generated apps. Pass one part to run only that: use, moved, check,
+# review, dev or drivers (which needs no PostgreSQL). Needs python3 and git.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
@@ -26,7 +26,7 @@ hidden() { ! cat "$dir/out" "$dir/err" | grep -F -- "$1" || fail "printed: $1"; 
 json() { python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); $1" "$dir/out" || fail "json: $1"; }
 # `within <tenths of a second> command..` repeats a check until it holds.
 within() { n=$1; shift; until "$@"; do n=$((n - 1)); [ "$n" -gt 0 ] || fail "never held: $*"; sleep 0.1; done; }
-nothing_left() { within 20 sh -c '! pgrep -f "$1/cache/inspect/[0-9]*[.]app" > /dev/null' - "$dir"; }
+nothing_left() { within 20 sh -c '! pgrep -f "$1/cache/inspect/[0-9]*[.]bin" > /dev/null' - "$dir"; }
 answers() { [ "$(curl -s -m 2 "$base/")" = "$1" ]; }
 logged() { grep -qF -- "$1" "$dir/log"; }
 reloaded() { [ "$(grep -c 'ready in' "$dir/log")" -ge "$1" ]; }
@@ -113,6 +113,36 @@ health 7
 run 1 db plan --json; json 'assert d["code"] == "not_started" and "main.blood" in d["message"]'
 run 1 call GET / --json; json 'assert d["code"] == "compile" and "main.blood" in d["message"]'
 nothing_left
+cd "$dir"
+fi
+
+if part moved; then
+"$cli" new moved --moskito "$root" > /dev/null
+cd moved
+mv app service
+sed 's/"app"/"service"/' workspace.blood > "$dir/workspace"; cp "$dir/workspace" workspace.blood
+"$cli" generate resource posts title:string > /dev/null
+[ -f service/posts.blood ] && [ ! -e app ] || fail 'the resource is not in service/'
+# A database of the user's own, where an older version kept its scratch data.
+python3 -I -c "import sqlite3; d=sqlite3.connect('moved.db.scratch'); d.execute('CREATE TABLE sentinel(id INTEGER PRIMARY KEY)'); d.commit(); d.close()"
+kept=$(cksum moved.db.scratch)
+run 0 db plan; has '1 create_posts'; ! grep -q 'could not be checked' "$dir/out" || fail 'no check for manual changes'
+run 0 db migrate; run 0 db diff
+[ "$kept" = "$(cksum moved.db.scratch)" ] || fail 'a database next to the live one changed'
+[ "$(echo moved.db*scratch*)" = moved.db.scratch ] || fail 'db left files'
+run 0 check
+run 0 call 'POST /posts {"title":"a"}' 'GET /posts/1'; has '  201 '
+run 0 call --fresh 'GET /posts/1'; has '  404'
+[ -z "$(find "$dir/cache" -name '*.db*' -o -name '*.log')" ] || fail 'call left files'
+run 0 routes; has '/posts/{id}'
+run 0 explain posts.create; has 'service/posts.blood:'
+run 0 openapi; has '/posts/{id}'
+run 0 doctor; has 'ok    database'
+run 0 upgrade --moskito "$root"; has 'Up to date.'
+git init -q; git add -A; git -c user.name=t -c user.email=t@example.test commit -qm start
+"$cli" generate field posts stars:int? > /dev/null
+git diff > "$dir/stars.patch"; git checkout -q .
+run 0 review "$dir/stars.patch"; has 'add column posts.stars'
 cd "$dir"
 fi
 
@@ -212,7 +242,7 @@ cp "$dir/main.orig" app/main.blood
 
 # A server that dies is reported, and `call` does not take a stranger on its port for it.
 within 600 reloaded 4
-pkill -KILL -f "$dir/cache/inspect/[0-9]*[.]app\$"
+pkill -KILL -f "$dir/cache/inspect/[0-9]*[.]bin\$"
 within 50 logged 'The server stopped'
 timeout 60 python3 -I -m http.server --bind 127.0.0.1 "$((port + 1))" > /dev/null 2>&1 & holder=$!
 within 50 curl -fs -o /dev/null "$base/"
@@ -240,7 +270,7 @@ kill "$dev"; rc=0; wait "$dev" || rc=$?; dev=; [ "$rc" = 1 ] || fail "call exite
 nothing_left
 # And during a request that does not end.
 "$cli" call GET /slow > /dev/null 2>&1 & dev=$!
-within 600 pgrep -f "$dir/cache/inspect/[0-9]*[.]app$" > /dev/null
+within 600 pgrep -f "$dir/cache/inspect/[0-9]*[.]bin$" > /dev/null
 sleep 0.5; kill "$dev"; rc=0; wait "$dev" || rc=$?; dev=; [ "$rc" = 1 ] || fail "call exited $rc on SIGTERM"
 nothing_left
 

@@ -3,6 +3,28 @@ namespace moskito.cli
 const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
+/// The directory of package `app` in the workspace at `root`: `app/`, or the member that has the
+/// name and a `main.blood`.
+fn app_dir(root: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$root/$MAIN") ?? false { return "app" }
+    let source = std.text.join([l.split("//")[0].clone() for l in (std.sys.Fs.read_text("$root/workspace.blood") ?? "").lines()], "\n")
+    let members = (source.split("members:").get_cloned(1) ?? "").split("]")[0].split("\"")
+    for i in 0..members.len() / 2 {
+        let member = members[2 * i + 1].clone()
+        let dirs: Vec<str> = [member.clone()]
+        if member.ends_with("/*") {
+            let base = member[..member.len() - 2].clone()
+            dirs = ["$base/${e.name}" for e in std.sys.Fs.list("$root/$base") ?? []]
+        }
+        for dir in dirs {
+            let main = "$dir/main.blood"
+            let found: Option<(str, str)> = try package_of(root, main)
+            if found == .Some(("app", "$dir/")) && (std.sys.Fs.exists("$root/$main") ?? false) { return dir.clone() }
+        }
+    }
+    "app"
+}
+
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
     for file in ["moskito/package", "moskito/moskito", "moskito/serve", "moskito/jobs", "moskito/poll", "moskito/request",
         "moskito/response", "moskito/ring", "moskito/server", "moskito/stream", "web/package", "web/web", "web/guard"] {
@@ -172,9 +194,11 @@ const PG_START: str = r#"    let pool = sql.pg.Pool.open_url(settings.database_u
 const SQLITE_START: str = r#"    let args = std.os.args()
     if args.get_cloned(0) == .Some("db") {
         // Pending migrations are tried out here before they touch the real database.
-        let scratch = settings.database_path.concat(".scratch")
-        defer std.sys.Fs.remove(scratch) ?? ()
-        return provide { sql.sqlite.Open(scratch, .{}) } { provide { moskito.db.ScratchDb } {
+        // Creating the directory fails if it exists, so only what is new here is removed.
+        let scratch = "${settings.database_path}.${std.sys.Process.pid()}-${std.sys.Clock.now()}.scratch"
+        std.sys.Fs.create_dir(scratch)?
+        defer std.sys.Fs.remove_tree(scratch) ?? ()
+        return provide { sql.sqlite.Open("$scratch/db", .{}) } { provide { moskito.db.ScratchDb } {
             provide { sql.sqlite.Open(settings.database_path, .{}) } { moskito.db.command(args.slice(1, args.len()), migrations(.Sqlite))? }
         } }
     }

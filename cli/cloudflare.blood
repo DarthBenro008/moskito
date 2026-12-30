@@ -1,21 +1,21 @@
 namespace moskito.cli
 
 fn cloudflare(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
-    if !present(MAIN)? || !present("app/package.blood")? || !present("workspace.blood")? {
-        fail Refusal { message: "Run from the project root containing $MAIN, app/package.blood and workspace.blood." }
+    if !present(p.main())? || !present("${p.app}/package.blood")? || !present("workspace.blood")? {
+        fail Refusal { message: "Run from the project root containing ${p.main()}, ${p.app}/package.blood and workspace.blood." }
     }
-    let manifest = read("app/package.blood")?
+    let manifest = read("${p.app}/package.blood")?
     if manifest.contains("\"sql.pg\"") {
         fail Refusal { message: "PostgreSQL projects cannot run on Cloudflare Workers. Durable Object SQLite supports projects created with --db sqlite or --db none." }
     }
     let has_db = manifest.contains("\"sql.sqlite\"")
-    let main_src = read(MAIN)?
+    let main_src = read(p.main())?
     if !main_src.contains("pub bundle App = {") {
-        fail Refusal { message: "$MAIN must group the layers it serves as `pub bundle App = { ... }`. A new project shows how." }
+        fail Refusal { message: "${p.main()} must group the layers it serves as `pub bundle App = { ... }`. A new project shows how." }
     }
-    if !main_src.contains("pub fn web()") { fail Refusal { message: "$MAIN must export `pub fn web() -> moskito.web.Options`." } }
+    if !main_src.contains("pub fn web()") { fail Refusal { message: "${p.main()} must export `pub fn web() -> moskito.web.Options`." } }
     if has_db && !main_src.contains("pub fn migrations(") {
-        fail Refusal { message: "$MAIN must export `pub fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration>`." }
+        fail Refusal { message: "${p.main()} must export `pub fn migrations(dialect: sql.Dialect) -> Vec<sql.Migration>`." }
     }
     p.original = read("workspace.blood")?
     let conflicts = Vec.new<str>()
@@ -64,7 +64,7 @@ compatibility_date = \"2026-01-01\"
 
 [build]
 command = \"sh ../vendor/cloudflare/build.sh\"
-watch_dir = [\"../app\", \"src\"]
+watch_dir = [\"../${p.app}\", \"src\"]
 $bindings")
     p.add("worker/package.json", "{
   \"name\": \"$wname\",

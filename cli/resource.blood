@@ -144,11 +144,11 @@ fn system_columns(fs: Vec<Field>, manifest: str) fails { Usage } {
 }
 
 /// Resources in this project that others can refer to.
-fn resources() -> Vec<str> needs { std.sys.Fs } {
+fn resources(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out = Vec.new<str>()
-    for file in std.sys.Fs.list("app") ?? [] {
+    for file in std.sys.Fs.list(dir) ?? [] {
         let name = file.name.replace(".blood", "")
-        if (try validate(name)).is_ok() && (std.sys.Fs.read_text("app/$name.blood") ?? "").contains("fn ${api_name(name)}.insert(") { out.push(name) }
+        if (try validate(name)).is_ok() && (std.sys.Fs.read_text("$dir/$name.blood") ?? "").contains("fn ${api_name(name)}.insert(") { out.push(name) }
     }
     out.sort()
     out
@@ -160,29 +160,29 @@ fn resource(mut p: Plan, name: str, move fs: Vec<Field>) needs { std.sys.Fs } fa
     if reserved.contains(name) || name.starts_with("sqlite_") || name.ends_with("_tests") || name.ends_with("_spec") {
         fail Usage { message: "Reserved resource '$name'. Choose another name." }
     }
-    if !present(MAIN)? { fail Refusal { message: "Run from the project root containing $MAIN." } }
-    if !(std.sys.Fs.stat("app")?.kind is .Dir) || !(std.sys.Fs.stat(MAIN)?.kind is .File) {
-        fail Refusal { message: "Use a regular $MAIN without symlinks." }
+    if !present(p.main())? { fail Refusal { message: "Run from the project root containing ${p.main()}." } }
+    if !(std.sys.Fs.stat(p.app)?.kind is .Dir) || !(std.sys.Fs.stat(p.main())?.kind is .File) {
+        fail Refusal { message: "Use a regular ${p.main()} without symlinks." }
     }
-    let manifest = read("app/package.blood")?
+    let manifest = read("${p.app}/package.blood")?
     let pg = manifest.contains("\"sql.pg\"")
     if !pg && !manifest.contains("\"sql.sqlite\"") { fail Refusal { message: "Persistent resources require new --db sqlite or --db postgres." } }
     system_columns(fs, manifest)?
     let api = api_name(name)
-    let source = "app/$name.blood"
-    let spec = "app/${name}_tests.blood"
+    let source = "${p.app}/$name.blood"
+    let spec = "${p.app}/${name}_tests.blood"
     let conflicts = Vec.new<str>()
     for path in [source.clone(), spec.clone()] { if present(path)? { conflicts.push(path.clone()) } }
     for f in mut fs {
-        if f.table != "" { f.nested = (std.sys.Fs.read_text("app/${f.table}_tests.blood") ?? "").contains(".Input needs { sql.Db }") }
+        if f.table != "" { f.nested = (std.sys.Fs.read_text("${p.app}/${f.table}_tests.blood") ?? "").contains(".Input needs { sql.Db }") }
     }
-    p.original = read(MAIN)?
-    if p.original.contains("fn $name(") || p.original.contains("path: \"/$name\"") { conflicts.push(MAIN.clone()) }
+    p.original = read(p.main())?
+    if p.original.contains("fn $name(") || p.original.contains("path: \"/$name\"") { conflicts.push(p.main()) }
     if !conflicts.is_empty() {
         fail Refusal { message: "Already exists: ${std.text.join(conflicts, ", ")}. Choose a different resource." }
     }
     p.updated = p.original.clone()
-    let version = next_version()?
+    let version = next_version(p.app)?
     p.add(move source, template(name, api, fs, version))
     p.add(move spec, tests(name, api, fs, pg))
     let signature = "fn $name(mut r: http.At<$api.Http.Routes>) -> http.Response"
@@ -193,12 +193,12 @@ fn resource(mut p: Plan, name: str, move fs: Vec<Field>) needs { std.sys.Fs } fa
     insert(mut p, "layers", "$api.Sql,")?
 }
 
-/// One more than the highest version of a migration in `app/`.
-fn next_version() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+/// One more than the highest version of a migration in `dir`.
+fn next_version(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let highest = 0u64
-    for file in std.sys.Fs.list("app")? {
+    for file in std.sys.Fs.list(dir)? {
         if !file.name.ends_with(".blood") || file.name.ends_with("_tests.blood") { continue }
-        let parts = (std.sys.Fs.read_text("app/${file.name}") ?? "").split("sql.Migration {")
+        let parts = (std.sys.Fs.read_text("$dir/${file.name}") ?? "").split("sql.Migration {")
         for i in 1..parts.len() {
             let words = parts[i].split("version:")
             let n = std.num.parse_u64((words.get_cloned(1) ?? "").split(",")[0].trim()) ?? 0
@@ -214,9 +214,9 @@ fn insert(mut p: Plan, key: str, line: str) fails { Refusal } {
     let start = parts[0].rfind("\n") ?? 0
     let indent = parts[0][start..parts[0].len()]
     if parts.len() != 2 || indent.trim() != "" {
-        fail Refusal { message: "Restore exactly one // moskito:$key marker on its own line in $MAIN." }
+        fail Refusal { message: "Restore exactly one // moskito:$key marker on its own line in ${p.main()}." }
     }
     let added = line.replace("\n", indent)
     p.updated = "${parts[0]}$added$indent$mark${parts[1]}"
-    p.report.edits.push("$MAIN before // moskito:$key\n$line")
+    p.report.edits.push("${p.main()} before // moskito:$key\n$line")
 }

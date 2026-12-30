@@ -94,3 +94,72 @@ test "a type that contains itself ends" {
     assert got.len() == 2
     assert got[0].at == "body.title"
 }
+
+test "making a route public or protected is always shown" {
+    let shut = sample_api("", "", "")?
+    let open = std.json.Value.parse(std.json.encode(shut).replace("\"operationId\"", "\"x-moskito-public\":true,\"operationId\""))?
+    assert lines(api_diff(open, shut)) == "!: is no longer public"
+    assert lines(api_diff(shut, open)) == "+: is now public"
+    assert api_diff(open, open).is_empty()
+    // The marker counts by its value.
+    assert swap(open, "\"x-moskito-public\":true", "\"x-moskito-public\":false")? == "!: is no longer public"
+    assert swap(shut, "\"operationId\"", "\"x-moskito-public\":false,\"operationId\"")? == ""
+}
+
+/// `POST /orders` whose request or response holds `item`, next to the component `Item`.
+fn orders(response: bool, item: str, fields: str, required: str = "") -> std.json.Value fails { std.json.Bad } {
+    let body = "\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"required\":[$required],\"properties\":{\"item\":$item}}}}"
+    std.json.Value.parse("{\"paths\":{\"/orders\":{\"post\":{${if response { "" } else { "\"requestBody\":{\"required\":true,$body}," }}\"responses\":{\"200\":{${if response { body } else { "" }}}}}}},\"components\":{\"schemas\":{\"Item\":{\"type\":\"object\",\"properties\":{$fields}},\"Tag\":{\"type\":\"string\"}}}}")?
+}
+
+const ITEM: str = "{\"$$ref\":\"#/components/schemas/Item\"}"
+const ID: str = "\"id\":{\"type\":\"integer\"}"
+
+fn or_null(schema: str) -> str { "{\"anyOf\":[$schema,{\"type\":\"null\"}]}" }
+
+test "null as an alternative widens a request and breaks a response" {
+    for some in [or_null(ITEM), "{\"anyOf\":[{\"type\":\"null\"},$ITEM]}"] {
+        let sent = orders(false, ITEM, ID, "\"item\"")?
+        assert lines(api_diff(sent, orders(false, some, ID)?)) == "+body.item: now accepts null"
+        assert lines(api_diff(orders(false, some, ID)?, sent)) == "!body.item: is now required\n!body.item: no longer accepts null"
+        let got = orders(true, ITEM, ID)?
+        assert lines(api_diff(got, orders(true, some, ID)?)) == "!200 response.item: may now be null"
+        assert lines(api_diff(orders(true, some, ID)?, got)) == "+200 response.item: is no longer null"
+        // The order of the two means nothing.
+        assert api_diff(orders(false, or_null(ITEM), ID)?, orders(false, some, ID)?).is_empty()
+    }
+}
+
+test "changes behind a null alternative are still found" {
+    let text = "\"id\":{\"type\":\"string\"}"
+    for (old, new, note) in [(ITEM.clone(), or_null(ITEM), "\n+body.item: now accepts null"), (or_null(ITEM), or_null(ITEM), "")] {
+        let before = orders(false, old, ID)?
+        assert lines(api_diff(before, orders(false, new, text)?)) == "!body.item.id: type changed from integer to string".concat(note)
+        assert lines(api_diff(before, orders(false, new, "")?)) == "!body.item.id: is no longer read".concat(note)
+        let must = std.json.Value.parse(std.json.encode(orders(false, new, ID)?).replace("\"Item\":{", "\"Item\":{\"required\":[\"id\"],"))?
+        assert lines(api_diff(before, must)) == "!body.item.id: is now required".concat(note)
+    }
+    assert lines(api_diff(orders(true, or_null(ITEM), ID)?, orders(true, or_null(ITEM), "")?)) == "!200 response.item.id: is no longer sent"
+    // A type that contains itself: each pair of schemas is judged where it is first met.
+    let own = "$ID,\"next\":$ITEM"
+    let later = own.replace("integer", "string").replace(ITEM, or_null(ITEM))
+    assert lines(api_diff(orders(false, ITEM, own)?, orders(false, ITEM, later)?)) == "!body.item.id: type changed from integer to string\n+body.item.next: now accepts null"
+    assert lines(api_diff(orders(false, ITEM, own)?, orders(false, or_null(ITEM), later)?)) == "!body.item.id: type changed from integer to string\n+body.item: now accepts null"
+}
+
+test "only a plain null alternative is unwrapped" {
+    let tag = "{\"$$ref\":\"#/components/schemas/Tag\"}"
+    let either = "{\"type\":[\"string\",\"null\"]}"
+    // `type` lists say the same as the wrapper.
+    for response in [false, true] {
+        assert api_diff(orders(response, either, ID)?, orders(response, or_null(tag), ID)?).is_empty()
+        assert api_diff(orders(response, or_null(tag), ID)?, orders(response, either, ID)?).is_empty()
+        assert lines(api_diff(orders(response, or_null(ITEM), ID)?, orders(response, or_null(tag), ID)?)).contains("type changed from object to string")
+    }
+    // No type at all takes null as well.
+    assert api_diff(orders(false, or_null(ITEM), ID)?, orders(false, "{}", ID)?).any({ c => c.breaking && c.at == "body.item" }) == false
+    // Anything more than that still needs a person.
+    for other in ["{\"anyOf\":[$ITEM,$tag]}", "{\"anyOf\":[$ITEM,$tag,{\"type\":\"null\"}]}", "{\"required\":[\"id\"],\"anyOf\":[$ITEM,{\"type\":\"null\"}]}"] {
+        assert lines(api_diff(orders(false, ITEM, ID)?, orders(false, other, ID)?)).starts_with("!body.item: anyOf changed")
+    }
+}

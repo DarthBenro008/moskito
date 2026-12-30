@@ -3,14 +3,14 @@ namespace moskito.cli
 /// Adds the field `f` to the resource `name`: to its types, queries, rules and tests, with a
 /// migration that gives existing rows `default`. Refuses rather than leaving a part out.
 fn field(mut p: Plan, name: str, f: Field, default: Option<str>) needs { std.sys.Fs } fails { Usage, Refusal, std.sys.IoError } {
-    let source = "app/$name.blood"
-    let spec = "app/${name}_tests.blood"
+    let source = "${p.app}/$name.blood"
+    let spec = "${p.app}/${name}_tests.blood"
     let api = api_name(name)
     let given = existing(f, default)?
     if f.table != "" { fail Usage { message: "A reference needs a decision about existing rows. Add it by hand, as AGENTS.md describes." } }
     if f.unique && (!f.optional || default.is_some()) { fail Usage { message: "Existing rows would all get the same value. Put ? after the type and leave out --default, so that they have none." } }
-    if !(try validate(name)).is_ok() || !present(source)? { fail Usage { message: "No resource '$name'. There are: ${std.text.join(resources(), ", ")}." } }
-    system_columns([f.clone()], read("app/package.blood")?)?
+    if !(try validate(name)).is_ok() || !present(source)? { fail Usage { message: "No resource '$name'. There are: ${std.text.join(resources(p.app), ", ")}." } }
+    system_columns([f.clone()], read("${p.app}/package.blood")?)?
     let s = read(source)?
     let opening = "struct $api.Row {"
     let from = (s.find(opening) ?? fail unknown(opening)) + opening.len()
@@ -28,10 +28,10 @@ fn field(mut p: Plan, name: str, f: Field, default: Option<str>) needs { std.sys
     s = queried(s, api, columns, f)?
     if f.limited() { s = ruled(s, api, f)? }
 
-    let main_src = read(MAIN)?
+    let main_src = read(p.main())?
     p.updated = main_src.clone()
     let unique = if f.unique { " CREATE UNIQUE INDEX ${quoted("${name}_${f.name}")} ON ${quoted(name)}(${quoted(f.name)});" } else { "" }
-    insert(mut p, "migrations", "sql.Migration { version: ${next_version()?}, name: \"add_${name}_${f.name}\", up: \"ALTER TABLE ${quoted(name)} ADD COLUMN ${quoted(f.name)} ${f.sql_type}$given;$unique\" },")?
+    insert(mut p, "migrations", "sql.Migration { version: ${next_version(p.app)?}, name: \"add_${name}_${f.name}\", up: \"ALTER TABLE ${quoted(name)} ADD COLUMN ${quoted(f.name)} ${f.sql_type}$given;$unique\" },")?
     let t = if present(spec)? { tested(read(spec)?, api, f, columns[columns.len() - 1]) } else { "" }
     p.report.message = "Existing rows get ${if given.is_empty() { "no value" } else { given.replace(" NOT NULL", "").replace(" DEFAULT ", "") }}. Next: moskito check && moskito test, then moskito db plan. Lists do not filter by ${f.name}."
     p.report.edits.push("edit $source")
@@ -39,7 +39,7 @@ fn field(mut p: Plan, name: str, f: Field, default: Option<str>) needs { std.sys
     if p.report.dry_run { return }
     std.sys.Fs.write_atomic(source, s)?
     if !t.is_empty() { std.sys.Fs.write_atomic(spec, t)? }
-    std.sys.Fs.write_atomic(MAIN, p.updated)?
+    std.sys.Fs.write_atomic(p.main(), p.updated)?
 }
 
 fn unknown(what: str) -> Refusal { Refusal { message: "The code of this resource has no $what as it was generated. Nothing was changed. Add the field by hand, as AGENTS.md describes." } }

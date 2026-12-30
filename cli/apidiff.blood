@@ -5,7 +5,7 @@ namespace moskito.cli
 @derive(std.Json, Eq, Show)
 struct Change { breaking: bool, route: str, at: str, message: str }
 
-struct Diff { old: std.json.Value, new: std.json.Value, route: str = "", response: bool = false, open: Vec<str> = [], changes: Vec<Change> = [] }
+struct Diff { old: std.json.Value, new: std.json.Value, route: str = "", response: bool = false, open: Vec<(std.json.Value, std.json.Value)> = [], changes: Vec<Change> = [] }
 
 fn Diff.note(mut d: Diff, breaking: bool, at: str, message: str) {
     let c = Change { breaking, route: d.route.clone(), at: at.clone(), message: message.clone() }
@@ -59,6 +59,9 @@ fn operation(mut d: Diff, a: Operation, b: Operation) {
     let id = text(at(a.op, "operationId"))
     let new_id = text(at(b.op, "operationId"))
     if id != new_id { d.note(true, "operationId", "renamed from '$id' to '$new_id'; generated clients rename the method") }
+
+    let was_public = yes(at(a.op, "x-moskito-public"))
+    if was_public != yes(at(b.op, "x-moskito-public")) { d.note(was_public, "", if was_public { "is no longer public" } else { "is now public" }) }
 
     let old_params = parameters(d.old, a)
     let new_params = parameters(d.new, b)
@@ -129,20 +132,31 @@ fn content(mut d: Diff, a: std.json.Value, b: std.json.Value, label: str) {
 }
 
 /// A request may only accept more and a response may only promise more. Both follow from one rule:
-/// `narrow` values must all be valid as `wide` ones.
-fn compare(mut d: Diff, old: std.json.Value, new: std.json.Value, label: str) {
+/// `narrow` values must all be valid as `wide` ones. `solid` leaves out null, judged already.
+fn compare(mut d: Diff, old: std.json.Value, new: std.json.Value, label: str, solid: bool = false) {
     // A type may contain itself: stop where the path meets the same pair of types again.
-    let pair = "${text(at(old, "$$ref"))}|${text(at(new, "$$ref"))}"
-    if pair != "|" && d.open.contains(pair) { return }
+    let pair = (old.clone(), new.clone())
+    if d.open.contains(pair) { return }
     d.open.push(pair)
     defer d.open.truncate(d.open.len() - 1)
     let a = resolve(d.old, old)
     let b = resolve(d.new, new)
+    let old_some = nullable(a)
+    let new_some = nullable(b)
+    if old_some.is_some() || new_some.is_some() {
+        let had = old_some.is_some() || takes_null(a)
+        let has = new_some.is_some() || takes_null(b)
+        if had != has {
+            d.note(has == d.response, label, if d.response { if has { "may now be null" } else { "is no longer null" } } else if has { "now accepts null" } else { "no longer accepts null" })
+        }
+        compare(mut d, old_some ?? old.clone(), new_some ?? new.clone(), label, true)
+        return
+    }
     let (wide, narrow) = if d.response { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
 
-    let old_types = types(a)
-    let new_types = types(b)
-    if !covers(types(wide), types(narrow)) {
+    let old_types = types(a, solid)
+    let new_types = types(b, solid)
+    if !covers(types(wide, solid), types(narrow, solid)) {
         d.note(true, label, "type changed from ${shown(old_types)} to ${shown(new_types)}")
         return
     }
@@ -199,9 +213,19 @@ fn covers(wide: Vec<str>, narrow: Vec<str>) -> bool {
     wide.is_empty() || (!narrow.is_empty() && narrow.all({ t => wide.contains(t) || (t == "integer" && wide.contains("number")) }))
 }
 
-fn types(schema: std.json.Value) -> Vec<str> {
-    match at(schema, "type") { .Str { value } => [value], v => [text(t) for t in items(v)] }
+fn types(schema: std.json.Value, solid: bool = false) -> Vec<str> {
+    match at(schema, "type") { .Str { value } => [value], v => [text(t) for t in items(v) if !solid || text(t) != "null"] }
 }
+
+/// `S` when `schema` is exactly `anyOf: [S, {"type": "null"}]`, in either order.
+fn nullable(schema: std.json.Value) -> Option<std.json.Value> {
+    let any = items(at(schema, "anyOf"))
+    if members(schema).len() != 1 || any.len() != 2 { return .None }
+    for i in 0..2 { if members(any[i]).len() == 1 && types(any[i]) == ["null"] { return .Some(any[1 - i].clone()) } }
+    .None
+}
+
+fn takes_null(schema: std.json.Value) -> bool { types(schema).contains("null") || members(schema).is_empty() }
 
 fn shown(types: Vec<str>) -> str { if types.is_empty() { "any" } else { std.text.join(types, " or ") } }
 

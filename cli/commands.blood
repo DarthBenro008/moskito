@@ -18,14 +18,17 @@ const MS: u64 = 1000000
 
 fn app_here() -> App needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
     let root = workspace(std.sys.Fs.resolve(".")?)?
-    if !std.sys.Fs.exists("$root/$MAIN")? { fail Refusal { message: "No $MAIN in $root. Run this in a project made by moskito new." } }
+    if !std.sys.Fs.exists("$root/${app_dir(root)}/main.blood")? { fail Refusal { message: "No $MAIN in $root, and no other workspace member is package app with a main.blood. Run this in a project made by moskito new." } }
     let base = cache_dir()?
     std.sys.Fs.make_dir_all(base)?
     let id = std.hash.fnv1a(root)
-    App { root, binary: "$base/$id.app", state: "$base/$id.dev" }
+    // Not `.app`: macOS kills a plain executable that is named like a bundle.
+    App { root, binary: "$base/$id.bin", state: "$base/$id.dev" }
 }
 
-fn uses(root: str, package: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/app/package.blood") ?? "").contains("\"$package\"") }
+fn main_source(root: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$root/${app_dir(root)}/main.blood") ?? "" }
+
+fn uses(root: str, package: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/${app_dir(root)}/package.blood") ?? "").contains("\"$package\"") }
 
 // Processes. Each runs in its own group, so that ending it also ends what it started.
 
@@ -110,7 +113,7 @@ fn port_in(env: Option<str>, dotenv: str, source: str) -> u16 fails { Refusal } 
 }
 
 fn port_of(root: str) -> u16 needs { std.sys.Fs, std.sys.Env } fails { Refusal } {
-    port_in(std.sys.Env.var("PORT"), std.sys.Fs.read_text("$root/.env") ?? "", std.sys.Fs.read_text("$root/$MAIN") ?? "")?
+    port_in(std.sys.Env.var("PORT"), std.sys.Fs.read_text("$root/.env") ?? "", main_source(root))?
 }
 
 /// `port` when nothing listens there, or any free port for 0.
@@ -314,7 +317,7 @@ const PARTS: Vec<str> = ["", "-wal", "-journal", "-shm"]
 
 /// Copies the SQLite database of `app` to `to`, or makes an empty one, and says how to use it.
 fn stand_in(app: App, to: str, with_rows: bool) -> Vec<str> needs { std.sys.Host } fails { Refusal, std.sys.IoError } {
-    let source = std.sys.Fs.read_text("${app.root}/$MAIN") ?? ""
+    let source = main_source(app.root)
     if !uses(app.root, "sql.sqlite") || !source.contains("env: \"DATABASE_PATH\")") { fail Refusal { message: "This needs a SQLite app whose Settings read DATABASE_PATH." } }
     let from = setting("DATABASE_PATH", std.sys.Env.var("DATABASE_PATH"), std.sys.Fs.read_text("${app.root}/.env") ?? "", source)
     if !from.starts_with("/") { from = "${app.root}/$from" }
@@ -343,10 +346,12 @@ fn send(app: App, list: Vec<Request>, on: Store = .Real) -> Vec<Response> needs 
     if dev is .None { build(app)? }
     let log = "${app.binary}.${std.sys.Process.pid()}.log"
     let db = "${app.binary}.${std.sys.Process.pid()}.db"
-    defer { for f in PARTS { std.sys.Fs.remove("$db$f") ?? () }; std.sys.Fs.remove("$db.scratch") ?? (); std.sys.Fs.remove(log) ?? () }
+    defer { std.sys.Fs.remove_tree(db) ?? (); std.sys.Fs.remove(log) ?? () }
     let set = Vec.new<str>()
     if !(on is .Real) {
-        set = stand_in(app, db, on is .Copy)?
+        // A directory, so that what the app leaves next to its database goes too.
+        std.sys.Fs.make_dir_all(db)?
+        set = stand_in(app, "$db/app.db", on is .Copy)?
         migrate(app, set)?
     }
     let signals = watcher()?
