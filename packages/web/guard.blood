@@ -66,8 +66,11 @@ pub fn Local.new() -> Local { Local { shards: new_shards() } }
 pub fn Local.close(move local: Local) { let Local { shards } = move local; close_shards(move shards) }
 
 pub fn Local.enter<T: std.Json>(local: Local, value: T) {
+    local.push_raw(std.json.encode(value))
+}
+
+fn Local.push_raw(local: Local, encoded: str) {
     let me = worker()
-    let encoded = std.json.encode(value)
     local.shards[me % SHARDS].with({ mut xs => xs.push((me, encoded.clone())) })
 }
 
@@ -80,12 +83,16 @@ pub fn Local.leave(local: Local) {
 }
 
 pub fn Local.get<T: std.Json>(local: Local) -> Option<T> {
+    let raw = local.top_raw()
+    if raw.is_empty() { .None } else { (try std.json.decode<T>(raw)).ok() }
+}
+
+fn Local.top_raw(local: Local) -> str {
     let me = worker()
-    let raw = local.shards[me % SHARDS].with({ xs => {
+    local.shards[me % SHARDS].with({ xs => {
         let out = ""
         let i = xs.len()
         while i > 0 { i = i - 1; if xs[i].0 == me { out = xs[i].1.clone(); break } }
         out
     } })
-    if raw.is_empty() { .None } else { (try std.json.decode<T>(raw)).ok() }
 }

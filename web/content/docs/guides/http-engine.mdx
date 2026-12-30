@@ -26,7 +26,7 @@ Provide layers whose state is safe to share across workers. Compilation rejects 
 | `idle_ms` | `u32` | 30000 | Idle connection lifetime |
 | `read_ms` | `u32` | 10000 | Deadline for the head and maximum pause during body reads |
 | `write_ms` | `u32` | 60000 | Maximum pause while sending a response |
-| `drain_ms` | `u64` | 5000 | Grace period for open requests after a stop signal |
+| `drain_ms` | `u64` | 5000 | Socket grace period once the I/O thread observes shutdown |
 
 Set `addr: .V4(std.sys.Ipv4Addr.UNSPECIFIED)` to listen on all IPv4 interfaces. Check firewall rules before exposing the port.
 
@@ -42,7 +42,9 @@ The defaults allow a 16 KiB request head, 8 KiB target and 1 MiB decoded body. C
 
 Clients over the connection cap get 503. With 64 refusals still being written, further connections close immediately. Check `ulimit -n` if accepts stall. Timers run roughly every 50 ms.
 
-On SIGINT or SIGTERM the server refuses new clients, closes idle sockets and lets active requests drain. After `drain_ms`, it closes their connections but still waits for running handlers. Bound external waits so deferred cleanup can run.
+On SIGINT or SIGTERM the server refuses new clients, closes idle sockets and lets active requests drain. Each I/O thread checks `drain_ms` on a roughly 50 ms timer and closes remaining sockets at expiry. Once all I/O threads finish, the server skips queued work and cancels its task scope.
+
+Check `std.tasks.scope_cancelled()` between steps in long-running worker handlers and return when it becomes true. Set timeouts on external waits. `serve` waits for running handlers to return before deferred cleanup, so `drain_ms` cannot guarantee a process exit time. With `workers: 0`, a blocking handler also delays socket closure.
 
 ## Native backends
 

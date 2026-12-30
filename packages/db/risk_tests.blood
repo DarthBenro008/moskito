@@ -191,3 +191,29 @@ test "a dangerous statement that is only partly understood says so" {
     let f = judge(mut j, "DROP TABLE posts", statements("DROP TABLE posts", .Postgres)?[0])
     assert f.risk is .Destructive && f.complete
 }
+
+test "only table renames move fresh names and row history" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        expect(d, .Safe, [
+            "CREATE TABLE a(id INTEGER); ALTER TABLE a RENAME TO b; DROP TABLE b;",
+            "CREATE TABLE a(id INTEGER); ALTER TABLE a RENAME TO b; ALTER TABLE b RENAME TO c; DROP TABLE c",
+        ])?
+        assert risk_of("ALTER TABLE posts RENAME TO b; DROP TABLE b", d)?.1.contains("drops b")
+        assert risk_of("CREATE TABLE a(id INTEGER); ALTER TABLE a RENAME TO posts; DROP TABLE posts", d)?.1.contains("drops posts")
+        assert risk_of("CREATE TABLE a(id INTEGER); ALTER TABLE a RENAME TO b; ALTER TABLE posts RENAME TO a; DROP TABLE a", d)?.1.contains("drops a")
+        expect(d, .Caution, ["CREATE TABLE a(id INTEGER); INSERT INTO a VALUES(1); ALTER TABLE a RENAME TO b; CREATE INDEX idx ON b(id)"])?
+    }
+}
+
+test "a column rename leaves an unrelated NULL backfill unchanged" {
+    for d in [sql.Dialect.Sqlite, .Postgres] {
+        for rename in ["RENAME COLUMN x TO b", "RENAME x TO b"] {
+            let j = Judge { dialect: d, live: Schema { tables: [table("a", [column("x", "integer", true)]), table("b", [column("id", "integer", true)])] }, populated: ["b"] }
+            let src = "ALTER TABLE a $rename; UPDATE b SET id=1 WHERE id IS NULL"
+            let ts = statements(src, d)?
+            let _ = judge(mut j, src, ts[0])
+            assert judge(mut j, src, ts[1]).risk is .Caution
+            assert j.renamed == ["a"]
+        }
+    }
+}

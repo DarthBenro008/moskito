@@ -100,6 +100,10 @@ service Typed {
     fn root() -> str
     @http.get(path: "/slow")
     fn slow() -> str
+    @http.get(path: "/spin")
+    fn spin() -> str
+    @http.get(path: "/cooperate")
+    fn cooperate() -> str
     @http.get(path: "/sized")
     fn sized() -> http.Response
     @http.get(path: "/close")
@@ -111,7 +115,16 @@ service Typed {
     @http.body(text)
     fn big(text: str) -> u64
 }
-layer Typed.Live: Typed needs { std.tasks.Tasks } {
+layer Typed.Live: Typed needs { std.tasks.Tasks, std.sys.Clock } {
+    fn spin() -> str {
+        let end = std.sys.Clock.now() + 1500000000
+        while std.sys.Clock.now() < end {}
+        "done"
+    }
+    fn cooperate() -> str {
+        while !std.tasks.scope_cancelled() {}
+        "done"
+    }
     fn root() -> str { "/" }
     fn slow() -> str { std.tasks.sleep(std.time.millis(600)) ?? () ; "/slow" }
     fn sized() -> http.Response { http.Response { status: 200, content_type: "", headers: "", body: .SizedEmpty(5) } }
@@ -129,6 +142,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, http.RouteCo
         if a.len() == 5 {
             provide { Typed.Live, Typed.Http.App } {
                 moskito.serve(std.num.parse_u64(a[0])?.to_u16(), .{
+                    drain_ms: if a[4] == "drain" { 50 } else { 5000 },
+                    queue: if a[4] == "drain" { 1 } else { 1024 },
                     io_threads: std.num.parse_u64(a[2])?, workers: std.num.parse_u64(a[3])?,
                 })?
             }
@@ -596,6 +611,43 @@ def typed(exe, port, backend, threads, workers, signum):
             proc.wait()
 
 
+def drain(exe, port, backend, threads, workers, signum):
+    def connect():
+        return socket.create_connection(("127.0.0.1", port), timeout=2)
+
+    for path in (b"/cooperate", b"/spin"):
+        proc = subprocess.Popen([exe, str(port), backend, str(threads), str(workers), "drain"])
+        try:
+            for _ in range(200):
+                try:
+                    connect().close()
+                    break
+                except ConnectionRefusedError:
+                    assert proc.poll() is None
+                    time.sleep(.01)
+            with connect() as active, connect() as queued, connect() as probe:
+                active.sendall(GET.replace(b"/", path, 1))
+                time.sleep(.05)
+                queued.sendall(GET.replace(b"/", b"/spin", 1))
+                time.sleep(.05)
+                # One running handler and one queued spin fill the server.
+                probe.sendall(GET)
+                with probe.makefile("rb") as f:
+                    reply(f, code=503)
+                start = time.monotonic()
+                proc.send_signal(signum)
+                assert not active.recv(1) and not queued.recv(1)
+                closed = time.monotonic() - start
+                assert .04 <= closed < .6, closed
+                assert proc.wait(.6 if path == b"/cooperate" else 2) == 0
+                elapsed = time.monotonic() - start
+                print(path.decode(), f"sockets closed {closed:.3f}s, exited {elapsed:.3f}s")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
@@ -616,7 +668,8 @@ def main():
         backend = "ring" if LINUX else "kqueue"
         modes = [(suite, backend, 2, 0, signal.SIGTERM), (suite, backend, 1, 0, signal.SIGINT),
                  (suite, backend, 2, 3, signal.SIGINT), (suite, backend, 1, 3, signal.SIGTERM),
-                 (typed, backend, 1, 0, signal.SIGTERM), (typed, backend, 2, 4, signal.SIGINT)]
+                 (typed, backend, 1, 0, signal.SIGTERM), (typed, backend, 2, 4, signal.SIGINT),
+                 (drain, backend, 1, 1, signal.SIGTERM)]
         with concurrent.futures.ThreadPoolExecutor() as pool:
             runs = [(m, pool.submit(m[0], exe, 9221 + i, *m[1:])) for i, m in enumerate(modes)]
         for mode, run in runs:

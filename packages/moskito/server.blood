@@ -9,6 +9,8 @@ pub struct Options {
     idle_ms: u32 = 30000,
     read_ms: u32 = 10000,
     write_ms: u32 = 60000,
+    /// Socket grace period on shutdown. Workers can check std.tasks.scope_cancelled()
+    /// after draining. Running handlers must return before serve can finish.
     drain_ms: u64 = 5000,
     /// Threads that run the handler, so that it may block. With 0 it runs on the I/O threads.
     workers: u64 = 0,
@@ -143,7 +145,9 @@ priv fn overdue(mut l: Loop, i: u64) -> bool {
     let c = l.slots[i]
     if c.fd < 0 { return false }
     let drain = l.env.drain
-    if l.env.now >= c.until || (drain != 0 && (l.env.now >= drain || (!unsent(c) && !c.busy && c.pipe is .None && c.rx.is_empty()))) { return true }
+    // No new clients can reuse a draining slot. Stop waiting for its worker's answer.
+    if drain != 0 && l.env.now >= drain { l.slots[i].busy = false ; return true }
+    if l.env.now >= c.until || (drain != 0 && !unsent(c) && !c.busy && c.pipe is .None && c.rx.is_empty()) { return true }
     l.scan = std.num.min(l.scan, c.until)
     false
 }
@@ -294,6 +298,7 @@ priv fn heed(mut l: Loop, shared: Shared, move n: Note) -> Option<u64> needs { H
     match move n {
         .Answer { work } => {
             let i = work.id
+            if !l.slots[i].busy { return .None } // Late answer after drain expiry.
             finish(mut l.slots[i], mut l.env, shared, move work)
             .Some(i)
         },
@@ -408,6 +413,9 @@ pub fn serve(addr: std.sys.SocketAddr, options: Options = Options {})
         }
         shared.stop.store(1, .Release)
         for task in move tasks { if task.join_ok() is .Err(e) { failure = .Some(e.clone()) } }
+        // No reactor can deliver more replies. Cancel only this server's scope, then
+        // wake idle workers and wait for running handlers before releasing their layers.
+        std.tasks.scope_token().cancel()
         shared.jobs.close()
         for task in move workers { task.join_ok() }
     }

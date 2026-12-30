@@ -49,23 +49,14 @@ pub fn request_id() -> str needs { RequestId } { RequestId.get() }
 
 const SHARDS: u64 = 64
 
-/// Remembers the ID of the request each worker is answering.
+/// Nested requests restore the worker's previous ID on leave.
 pub layer Ids: RequestId {
-    let shards: Vec<std.sync.Mutex<Vec<(u64, str)>>> = new_shards()
-    defer close_shards(move shards)
+    let ids: Local = Local.new()
+    defer Local.close(move ids)
 
-    fn get() -> str {
-        let me = worker()
-        shards[me % SHARDS].with({ ids => match ids.find({ x => x.0 == me }) { .Some(x) => x.1.clone(), .None => "" } })
-    }
-    fn enter(id: str) {
-        let me = worker()
-        shards[me % SHARDS].with({ mut ids => ids.push((me, id.clone())) })
-    }
-    fn leave() {
-        let me = worker()
-        shards[me % SHARDS].with({ mut ids => ids.retain({ x => x.0 != me }) })
-    }
+    fn get() -> str { ids.top_raw() }
+    fn enter(id: str) { ids.push_raw(id) }
+    fn leave() { ids.leave() }
 }
 
 fn new_shards() -> Vec<std.sync.Mutex<Vec<(u64, str)>>> {
@@ -150,10 +141,14 @@ pub layer Stack(options: Options): http.App needs { http.App, Log, RequestId, st
 
 const ID: str = "X-Request-Id"
 
-/// Time-ordered, so sorting by ID sorts by arrival.
+/// UUIDv7 uses Unix milliseconds. If randomness fails, split a process-local counter
+/// across the two payload fields. These fallback IDs are predictable and can repeat across processes.
 fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    "${std.Uuid.v7() ?? std.Uuid.v7_from(now / 1000000, 0, now)}"
+    if (try std.Uuid.v7()) is .Ok(id) { return "$id" }
+    let ns = std.sys.Clock.wall().ns
+    let ms = if ns <= 0 { 0u64 } else { (ns / 1000000).to_u64() }
+    let seq = std.sync.next_unique_id()
+    "${std.Uuid.v7_from(ms, seq >> 62, seq & 0x3fffffffffffffff)}"
 }
 
 /// Only characters that are safe in headers, logs and shell commands.

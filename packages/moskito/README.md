@@ -71,9 +71,12 @@ take longer if it never pauses for 10 seconds, and a response if the client neve
 for 60 seconds. Timers are checked about every 50 ms. All of this is in [Options](server.blood).
 Check `ulimit -n`: out of descriptors, the server waits until some are free.
 
-At SIGINT or SIGTERM the server refuses new clients and closes idle connections. Requests that have begun
-get five seconds to finish. After that their connections are closed, but `serve` still waits for running
-handlers.
+On SIGINT or SIGTERM the server refuses new clients and closes idle connections. Active sockets
+get up to `drain_ms` (default 5000) from when the I/O thread observes shutdown, checked on the
+same timer. Once all I/O threads finish, the server cancels its task scope and skips queued jobs.
+Long-running workers can check `std.tasks.scope_cancelled()` between steps and return promptly.
+Bound external waits separately. `serve` waits for running handlers before cleanup, so process exit
+can take longer. With `workers: 0`, a blocking handler also delays the I/O thread's timer.
 
 [Limits](request.blood) defaults to 16 KiB for the head, 8 KiB for the target
 and 1 MiB for the decoded body. Chunk metadata has a separate head-sized budget.

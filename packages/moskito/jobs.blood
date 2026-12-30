@@ -92,25 +92,28 @@ priv fn hand_off(mut c: Conn, e: Env, jobs: std.sync.Channel<Job>, id: u64, used
     }
 }
 
-/// Runs handlers until the queue is closed and empty.
+/// Closing a channel leaves buffered jobs readable. Discard them once draining ends.
 priv fn worker(jobs: std.sync.Channel<Job>) needs { Handler } {
     let spare = std.bytes.Bytes.new()
     loop {
         match move (try jobs.recv()) {
-            .Ok(job) => match move job {
-                .Call { work, to } => {
-                    let at = 0u64
-                    work.response = call(mut work.rx, mut work.decoder, mut at, work.used, mut spare)
-                    work.used = at
-                    if spare.cap() > 2 * BATCH { spare = std.bytes.Bytes.new() }
-                    post(to, .Answer { work })
-                    drop_outbox(move to)
-                },
-                .Stream { head, io } => {
-                    let h = io.head
-                    let s = head.view_of()
-                    Handler.stream(s[0..h.method], target(s, h.path, h.target), s, move io)
-                },
+            .Ok(job) => {
+                if std.tasks.scope_cancelled() { drop_job(move job) ; break }
+                match move job {
+                    .Call { work, to } => {
+                        let at = 0u64
+                        work.response = call(mut work.rx, mut work.decoder, mut at, work.used, mut spare)
+                        work.used = at
+                        if spare.cap() > 2 * BATCH { spare = std.bytes.Bytes.new() }
+                        post(to, .Answer { work })
+                        drop_outbox(move to)
+                    },
+                    .Stream { head, io } => {
+                        let h = io.head
+                        let s = head.view_of()
+                        Handler.stream(s[0..h.method], target(s, h.path, h.target), s, move io)
+                    },
+                }
             },
             .Err(_) => break,
         }
