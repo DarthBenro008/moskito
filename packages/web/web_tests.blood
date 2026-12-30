@@ -119,3 +119,38 @@ test "a handler's own header wins and an empty list adds none" {
         assert http.call(.Get, "/items/0").header("X-Frame-Options").is_none()
     }
 }
+
+test "nested request IDs restore the worker's previous ID" {
+    provide { Ids } {
+        RequestId.enter("outer")
+        RequestId.enter("inner")
+        assert request_id() == "inner"
+        RequestId.leave()
+        assert request_id() == "outer"
+        RequestId.leave()
+        assert request_id() == ""
+        RequestId.leave()
+        assert request_id() == ""
+    }
+}
+
+layer Frozen: std.sys.Clock {
+    fn now() -> u64 { 5000000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1800000000000000000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+test "request IDs use wall milliseconds and stay distinct when randomness fails" {
+    provide { Frozen, NoRandom } {
+        let a = new_id()
+        let b = new_id()
+        assert a != b
+        assert a.starts_with("01a3185c-5000-7") && b.starts_with("01a3185c-5000-7")
+    }
+    provide { Frozen, std.sys.Random.Fixed } { assert new_id().starts_with("01a3185c-5000-7") }
+}

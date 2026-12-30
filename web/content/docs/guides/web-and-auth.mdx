@@ -108,7 +108,7 @@ A failed `enter` returns 401 with `WWW-Authenticate: Bearer`. `leave` runs even 
 
 ## Correlate logs and redact failures
 
-`Ids` implements `RequestId`. Valid incoming IDs contain 1–128 ASCII letters, digits, hyphens, underscores or dots. Otherwise the stack generates a UUIDv7. `moskito.web.request_id()` returns the current ID or an empty string outside the handler, including in a forked task.
+`Ids` implements `RequestId`. Valid incoming IDs contain 1–128 ASCII letters, digits, hyphens, underscores or dots. Otherwise the stack generates a UUIDv7 using Unix milliseconds. If randomness fails, a process-local counter keeps fallback IDs distinct within the process. They are predictable and can repeat across restarts. `moskito.web.request_id()` returns the current ID or an empty string outside the handler, including in a forked task.
 
 `Log.Stderr` writes whole JSON lines. Request records contain `time`, `level`, `request_id`, `method`, matched `route`, `path`, `status`, `bytes` and `duration_us`. The path omits the query. Application code can add correlated entries with `moskito.web.log("info", "post saved")`.
 
