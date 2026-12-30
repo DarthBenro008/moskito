@@ -17,7 +17,9 @@ pub struct ServeOptions {
     pub idle_ms: u32 = 30000,
     pub read_ms: u32 = 10000,
     pub write_ms: u32 = 60000,
-    /// How long open requests may take to finish after SIGINT or SIGTERM.
+    /// Socket grace period after SIGINT or SIGTERM. Once I/O drains, queued work is discarded.
+    /// Running workers can check std.tasks.scope_cancelled(). Serve waits for them to return.
+    /// With workers: 0 a blocking handler also delays socket closure.
     pub drain_ms: u64 = 5000,
 }
 
