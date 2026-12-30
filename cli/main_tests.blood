@@ -127,6 +127,49 @@ test "generate cloudflare refuses postgresql projects without writing files" {
     }
 }
 
+/// A project whose package `app` is in `dir`, next to one that only looks like it.
+fn moved_fixture(dir: str, members: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    fixture()?
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all("vendor/web")?
+    std.sys.write_text("$dir/main.blood", read(MAIN)?)?
+    std.sys.write_text("$dir/package.blood", "Package {\n    name: \"app\"\n    entry: \"app.main\"\n    deps: [Dep { name: \"sql.sqlite\" }]\n}\n")?
+    std.sys.write_text("vendor/web/main.blood", "")?
+    std.sys.write_text("vendor/web/package.blood", "Package { name: \"moskito.web\", deps: [Dep { name: \"app\" }] }")?
+    std.sys.write_text("workspace.blood", "Workspace {\n    // members: [\"old\"]\n    members: [$members]\n}\n")?
+    for file in ["main", "package"] { std.sys.Fs.remove("app/$file.blood")? }
+}
+
+test "the app is found through the workspace" {
+    for (dir, members) in [("service", "\"vendor/*\", \"service\""), ("services/shop", "\"vendor/*\",\n        \"services/*\",\n    ")] {
+        provide { std.sys.MemFs } {
+            fixture()?
+            assert app_dir(".") == "app"
+        }
+        provide { std.sys.MemFs } {
+            moved_fixture(dir, members)?
+            assert app_dir(".") == dir && uses(".", "sql.sqlite") && !uses(".", "sql.pg") && main_source(".").contains("moskito:routes")
+            // The usual place wins, and is the answer when there is none.
+            std.sys.write_text(MAIN, "")?
+            assert app_dir(".") == "app"
+            std.sys.Fs.remove(MAIN)?
+            std.sys.Fs.remove("$dir/main.blood")?
+            assert app_dir(".") == "app"
+        }
+    }
+}
+
+test "generators write to a moved app" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        moved_fixture("service", "\"service\", \"vendor/*\"")?
+        let r = run(["generate", "resource", "posts", "title:string"])?
+        assert r.create == ["service/posts.blood", "service/posts_tests.blood"] && read("service/main.blood")?.contains("Posts.Sql,")
+        let _ = run(["generate", "field", "posts", "stars:int", "--default", "3"])?
+        assert read("service/posts.blood")?.contains("stars: i64") && read("service/main.blood")?.contains("version: 2, name: \"add_posts_stars\"")
+        assert std.sys.Fs.list("app")?.is_empty()
+    }
+}
+
 test "a new SQLite app plans in a directory of its own, away from the files next to its database" {
     provide { std.sys.Host } {
         let p = Plan {}

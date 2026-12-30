@@ -8,9 +8,11 @@ struct Report {
     dry_run: bool = false, create: Vec<str> = [], edits: Vec<str> = [],
 }
 
-struct Plan { report: Report = .{}, contents: Vec<str> = [], original: str = "", updated: str = "" }
+struct Plan { report: Report = .{}, app: str = "app", contents: Vec<str> = [], original: str = "", updated: str = "" }
 struct Refusal { message: str }
 struct Usage { message: str }
+
+fn Plan.main(p: Plan) -> str { "${p.app}/main.blood" }
 
 fn Plan.add(mut p: Plan, move path: str, move body: str) {
     p.report.create.push(move path)
@@ -48,7 +50,7 @@ fn checkout() -> str needs { std.sys.Fs, std.sys.Process } {
 
 fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sys.Env } fails { Usage, Refusal, std.sys.IoError } {
     let words = [a.clone() for a in args if a != "--json" && a != "--dry-run"]
-    let p = Plan {}
+    let p = Plan { app: app_dir(".") }
     p.report.dry_run = args.contains("--dry-run")
     if words.len() >= 2 && words[0] == "new" {
         validate(words[1].replace("-", "_"))?
@@ -73,20 +75,20 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
             if db != "none" { std.sys.Fs.create_dir("${words[1]}/vendor/db")? }
         }
     } else if words.len() >= 4 && words[0] == "generate" && words[1] == "resource" {
-        let fs = fields(words.slice(3, words.len()), resources())?
+        let fs = fields(words.slice(3, words.len()), resources(p.app))?
         resource(mut p, words[2], move fs)?
         if !p.report.dry_run {
-            let fd = std.sys.Fs.open("app/package.blood", .Read)?
+            let fd = std.sys.Fs.open("${p.app}/package.blood", .Read)?
             defer std.sys.Fs.close(move fd) ?? ()
             std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-            if read(MAIN)? != p.original { fail Refusal { message: "$MAIN changed. Review it and retry." } }
+            if read(p.main())? != p.original { fail Refusal { message: "${p.main()} changed. Review it and retry." } }
             publish(p)?
-            if read(MAIN)? != p.original { fail Refusal { message: "$MAIN changed. Register the new files manually." } }
-            std.sys.Fs.write_atomic(MAIN, p.updated)?
+            if read(p.main())? != p.original { fail Refusal { message: "${p.main()} changed. Register the new files manually." } }
+            std.sys.Fs.write_atomic(p.main(), p.updated)?
         }
         return p.report
     } else if (words.len() == 4 || (words.len() == 6 && words[4] == "--default")) && words[0] == "generate" && words[1] == "field" {
-        let fs = fields([words[3].clone()], resources())?
+        let fs = fields([words[3].clone()], resources(p.app))?
         field(mut p, words[2], fs[0], words.get_cloned(5))?
         return p.report
     } else if words.len() > 0 && words[0] == "upgrade" {
@@ -97,7 +99,7 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
         if words.len() != 2 && (words.len() != 4 || words[2] != "--moskito") { fail Usage { message: USAGE } }
         cloudflare(mut p, if words.len() == 4 { words[3].clone() } else { std.sys.Env.var("MOSKITO_ROOT") ?? checkout.clone() })?
         if !p.report.dry_run {
-            let fd = std.sys.Fs.open("app/package.blood", .Read)?
+            let fd = std.sys.Fs.open("${p.app}/package.blood", .Read)?
             defer std.sys.Fs.close(move fd) ?? ()
             std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
             if read("workspace.blood")? != p.original { fail Refusal { message: "workspace.blood changed. Review it and retry." } }
@@ -112,9 +114,9 @@ fn run(args: Vec<str>, checkout: str = ".") -> Report needs { std.sys.Fs, std.sy
     p.report
 }
 
-/// Replace the copy of the framework in this project. Nothing in `app/` changes.
+/// Replace the copy of the framework in this project. The app itself does not change.
 fn upgrade(mut p: Plan, root: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
-    let app = read("app/package.blood")?
+    let app = read("${p.app}/package.blood")?
     if !present("vendor/moskito")? { fail Refusal { message: "No vendor/moskito here. Run this in a project made by moskito new." } }
     let fresh = Plan {}
     project(mut fresh, "app", if app.contains("\"sql.pg\"") { "postgres" } else if app.contains("\"sql.sqlite\"") { "sqlite" } else { "none" }, root)?

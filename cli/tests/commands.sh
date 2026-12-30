@@ -1,6 +1,6 @@
 #!/bin/sh
-# Uses each everyday command on generated apps. Pass one part to run only that: use, check, review,
-# dev or drivers (which needs no PostgreSQL). Needs python3 and git.
+# Uses each everyday command on generated apps. Pass one part to run only that: use, moved, check,
+# review, dev or drivers (which needs no PostgreSQL). Needs python3 and git.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 dir=$(mktemp -d)
@@ -113,6 +113,36 @@ health 7
 run 1 db plan --json; json 'assert d["code"] == "not_started" and "main.blood" in d["message"]'
 run 1 call GET / --json; json 'assert d["code"] == "compile" and "main.blood" in d["message"]'
 nothing_left
+cd "$dir"
+fi
+
+if part moved; then
+"$cli" new shop --moskito "$root" > /dev/null
+cd shop
+mv app service
+sed 's/"app"/"service"/' workspace.blood > "$dir/workspace"; cp "$dir/workspace" workspace.blood
+"$cli" generate resource posts title:string > /dev/null
+[ -f service/posts.blood ] && [ ! -e app ] || fail 'the resource is not in service/'
+# A database of the user's own, where an older version kept its scratch data.
+python3 -I -c "import sqlite3; d=sqlite3.connect('shop.db.scratch'); d.execute('CREATE TABLE sentinel(id INTEGER PRIMARY KEY)'); d.commit(); d.close()"
+kept=$(cksum shop.db.scratch)
+run 0 db plan; has '1 create_posts'; ! grep -q 'could not be checked' "$dir/out" || fail 'no check for manual changes'
+run 0 db migrate; run 0 db diff
+[ "$kept" = "$(cksum shop.db.scratch)" ] || fail 'a database next to the live one changed'
+[ "$(echo shop.db*scratch*)" = shop.db.scratch ] || fail 'db left files'
+run 0 check
+run 0 call 'POST /posts {"title":"a"}' 'GET /posts/1'; has '  201 '
+run 0 call --fresh 'GET /posts/1'; has '  404'
+[ -z "$(find "$dir/cache" -name '*.db*' -o -name '*.log')" ] || fail 'call left files'
+run 0 routes; has '/posts/{id}'
+run 0 explain posts.create; has 'service/posts.blood:'
+run 0 openapi; has '/posts/{id}'
+run 0 doctor; has 'ok    database'
+run 0 upgrade --moskito "$root"; has 'Up to date.'
+git init -q; git add -A; git -c user.name=t -c user.email=t@example.test commit -qm start
+"$cli" generate field posts stars:int? > /dev/null
+git diff > "$dir/stars.patch"; git checkout -q .
+run 0 review "$dir/stars.patch"; has 'add column posts.stars'
 cd "$dir"
 fi
 

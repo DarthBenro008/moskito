@@ -3,6 +3,28 @@ namespace moskito.cli
 const MAIN: str = "app/main.blood"
 const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
 
+/// The directory of package `app` in the workspace at `root`: `app/`, or the member that has the
+/// name and a `main.blood`.
+fn app_dir(root: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$root/$MAIN") ?? false { return "app" }
+    let source = std.text.join([l.split("//")[0].clone() for l in (std.sys.Fs.read_text("$root/workspace.blood") ?? "").lines()], "\n")
+    let members = (source.split("members:").get_cloned(1) ?? "").split("]")[0].split("\"")
+    for i in 0..members.len() / 2 {
+        let member = members[2 * i + 1].clone()
+        let dirs: Vec<str> = [member.clone()]
+        if member.ends_with("/*") {
+            let base = member[..member.len() - 2].clone()
+            dirs = ["$base/${e.name}" for e in std.sys.Fs.list("$root/$base") ?? []]
+        }
+        for dir in dirs {
+            let main = "$dir/main.blood"
+            let found: Option<(str, str)> = try package_of(root, main)
+            if found == .Some(("app", "$dir/")) && (std.sys.Fs.exists("$root/$main") ?? false) { return dir.clone() }
+        }
+    }
+    "app"
+}
+
 fn project(mut p: Plan, name: str, db: str, root: str) needs { std.sys.Fs } fails { Refusal } {
     for file in ["moskito/package", "moskito/moskito", "moskito/serve", "moskito/jobs", "moskito/poll", "moskito/request",
         "moskito/response", "moskito/ring", "moskito/server", "moskito/stream", "web/package", "web/web", "web/guard"] {

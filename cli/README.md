@@ -47,7 +47,7 @@ Add `?` for a value that may be missing (`bio:text?`), `:unique` for one that ma
 
 Resource names are literal paths and table names. Use lowercase ASCII names starting with a letter and containing only letters, digits and underscores, up to 63 bytes. The primary key `id` is automatic.
 
-Generate from the workspace root. Keep the five indented `// moskito:` lines in `app/main.blood`. They mark routes, service dependencies, handlers, migrations and layers. A new migration gets the version after the highest one in `app/`. Keep them in order. Review versions when adding manual migrations or merging branches.
+Generate from the workspace root. `app/` may be moved: update `members` in `workspace.blood`, and every command finds the member that is package `app`. Keep the five indented `// moskito:` lines in `app/main.blood`. They mark routes, service dependencies, handlers, migrations and layers. A new migration gets the version after the highest one in `app/`. Keep them in order. Review versions when adding manual migrations or merging branches.
 
 `new` and `generate` accept `--dry-run` and `--json`. Their schema version 1 includes `ok`, `code`, `message`, `dry_run`, `create` (paths) and `edits` (insertions with their markers). Exit 0 means success, 1 means refusal or I/O failure, 2 means usage error. Each file is published atomically on filesystems supporting hard links. A write failure can leave some new files in place. Avoid concurrent manual edits while generating.
 
