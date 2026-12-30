@@ -23,7 +23,7 @@ if "$bin" 2> "$dir/err"; then exit 1; fi
 grep 'Pending migrations: 1 create_posts.*db migrate' "$dir/err"
 "$bin" db plan
 "$bin" db migrate
-[ ! -e posts.db.scratch ]
+[ -z "$(find . -name "*.scratch")" ]
 if PORT=high "$bin" 2> "$dir/err"; then exit 1; fi
 grep PORT "$dir/err"
 start

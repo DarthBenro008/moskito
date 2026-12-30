@@ -344,10 +344,12 @@ fn send(app: App, list: Vec<Request>, on: Store = .Real) -> Vec<Response> needs 
     if dev is .None { build(app)? }
     let log = "${app.binary}.${std.sys.Process.pid()}.log"
     let db = "${app.binary}.${std.sys.Process.pid()}.db"
-    defer { for f in PARTS { std.sys.Fs.remove("$db$f") ?? () }; std.sys.Fs.remove("$db.scratch") ?? (); std.sys.Fs.remove(log) ?? () }
+    defer { std.sys.Fs.remove_tree(db) ?? (); std.sys.Fs.remove(log) ?? () }
     let set = Vec.new<str>()
     if !(on is .Real) {
-        set = stand_in(app, db, on is .Copy)?
+        // A directory, so that what the app leaves next to its database goes too.
+        std.sys.Fs.make_dir_all(db)?
+        set = stand_in(app, "$db/app.db", on is .Copy)?
         migrate(app, set)?
     }
     let signals = watcher()?

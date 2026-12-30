@@ -172,9 +172,11 @@ const PG_START: str = r#"    let pool = sql.pg.Pool.open_url(settings.database_u
 const SQLITE_START: str = r#"    let args = std.os.args()
     if args.get_cloned(0) == .Some("db") {
         // Pending migrations are tried out here before they touch the real database.
-        let scratch = settings.database_path.concat(".scratch")
-        defer std.sys.Fs.remove(scratch) ?? ()
-        return provide { sql.sqlite.Open(scratch, .{}) } { provide { moskito.db.ScratchDb } {
+        // Creating the directory fails if it exists, so only what is new here is removed.
+        let scratch = "${settings.database_path}.${std.sys.Process.pid()}-${std.sys.Clock.now()}.scratch"
+        std.sys.Fs.create_dir(scratch)?
+        defer std.sys.Fs.remove_tree(scratch) ?? ()
+        return provide { sql.sqlite.Open("$scratch/db", .{}) } { provide { moskito.db.ScratchDb } {
             provide { sql.sqlite.Open(settings.database_path, .{}) } { moskito.db.command(args.slice(1, args.len()), migrations(.Sqlite))? }
         } }
     }

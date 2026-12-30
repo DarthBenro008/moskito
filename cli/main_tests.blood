@@ -126,3 +126,12 @@ test "generate cloudflare refuses postgresql projects without writing files" {
         assert msg.contains("PostgreSQL") && !present("worker")? && read("workspace.blood")? == before
     }
 }
+
+test "a new SQLite app plans in a directory of its own, away from the files next to its database" {
+    provide { std.sys.Host } {
+        let p = Plan {}
+        project(mut p, "items", "sqlite", ".")?
+        let main = p.contents[p.report.create.index_of("items/app/main.blood") ?? 0].clone()
+        assert main.contains("std.sys.Fs.create_dir(scratch)?\n        defer std.sys.Fs.remove_tree(scratch)") && !main.contains("Fs.remove(") && !main.contains("concat(\".scratch\")")
+    }
+}

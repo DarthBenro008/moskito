@@ -85,7 +85,7 @@ The hash covers the target, server, history, SQL, live schema differences and ri
 
 ## Understand what planning can prove
 
-- SQLite uses a separate empty scratch database. Using a new temporary file avoids the roughly 2 MB overhead of compiling the SQLite engine again for `sql.sqlite.Memory`.
+- SQLite uses a separate empty scratch database. Generated apps create it in a new private directory next to the database and remove only that directory. This avoids the roughly 2 MB overhead of compiling the SQLite engine again for `sql.sqlite.Memory`.
 - PostgreSQL uses a temporary schema in a rolled-back transaction and needs `CREATE` on the database. It skips schema-qualified and unknown SQL that could reach live tables.
 - Empty scratch tables cannot reveal duplicate values under a new unique index. All pending migrations share a transaction when applied. A failure rolls them back together. A lost connection during commit leaves the outcome uncertain. Recheck `db plan` before retrying.
 
