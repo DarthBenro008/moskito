@@ -22,7 +22,8 @@ fn app_here() -> App needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.
     let base = cache_dir()?
     std.sys.Fs.make_dir_all(base)?
     let id = std.hash.fnv1a(root)
-    App { root, binary: "$base/$id.app", state: "$base/$id.dev" }
+    // Not `.app`: macOS kills a plain executable that is named like a bundle.
+    App { root, binary: "$base/$id.bin", state: "$base/$id.dev" }
 }
 
 fn uses(root: str, package: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/app/package.blood") ?? "").contains("\"$package\"") }

@@ -26,7 +26,7 @@ hidden() { ! cat "$dir/out" "$dir/err" | grep -F -- "$1" || fail "printed: $1"; 
 json() { python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); $1" "$dir/out" || fail "json: $1"; }
 # `within <tenths of a second> command..` repeats a check until it holds.
 within() { n=$1; shift; until "$@"; do n=$((n - 1)); [ "$n" -gt 0 ] || fail "never held: $*"; sleep 0.1; done; }
-nothing_left() { within 20 sh -c '! pgrep -f "$1/cache/inspect/[0-9]*[.]app" > /dev/null' - "$dir"; }
+nothing_left() { within 20 sh -c '! pgrep -f "$1/cache/inspect/[0-9]*[.]bin" > /dev/null' - "$dir"; }
 answers() { [ "$(curl -s -m 2 "$base/")" = "$1" ]; }
 logged() { grep -qF -- "$1" "$dir/log"; }
 reloaded() { [ "$(grep -c 'ready in' "$dir/log")" -ge "$1" ]; }
@@ -212,7 +212,7 @@ cp "$dir/main.orig" app/main.blood
 
 # A server that dies is reported, and `call` does not take a stranger on its port for it.
 within 600 reloaded 4
-pkill -KILL -f "$dir/cache/inspect/[0-9]*[.]app\$"
+pkill -KILL -f "$dir/cache/inspect/[0-9]*[.]bin\$"
 within 50 logged 'The server stopped'
 timeout 60 python3 -I -m http.server --bind 127.0.0.1 "$((port + 1))" > /dev/null 2>&1 & holder=$!
 within 50 curl -fs -o /dev/null "$base/"
@@ -240,7 +240,7 @@ kill "$dev"; rc=0; wait "$dev" || rc=$?; dev=; [ "$rc" = 1 ] || fail "call exite
 nothing_left
 # And during a request that does not end.
 "$cli" call GET /slow > /dev/null 2>&1 & dev=$!
-within 600 pgrep -f "$dir/cache/inspect/[0-9]*[.]app$" > /dev/null
+within 600 pgrep -f "$dir/cache/inspect/[0-9]*[.]bin$" > /dev/null
 sleep 0.5; kill "$dev"; rc=0; wait "$dev" || rc=$?; dev=; [ "$rc" = 1 ] || fail "call exited $rc on SIGTERM"
 nothing_left
 
