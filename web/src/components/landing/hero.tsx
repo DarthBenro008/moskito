@@ -5,8 +5,8 @@ import { installs } from './data';
 import { begin, reducedMotion, useFrames } from './motion';
 import { Choice, CopyButton } from './ui';
 
-/** Requests per millisecond at 263,062 a second. The flight path has one wingbeat for each. */
-const BEATS = 263;
+/** Requests per millisecond at 192,715 a second. The flight path has one wingbeat for each. */
+const BEATS = 193;
 const INTRO = 1900;
 
 /** x and y as a share of the stage, and the depth: below 0 is behind the headline. */

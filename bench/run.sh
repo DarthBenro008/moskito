@@ -1,7 +1,8 @@
 #!/bin/bash
 # Compares servers on one JSON route (`GET /posts/{id}`). On Linux, each server runs alone on core 0
 # and wrk on cores 1 and 2. On macOS, servers and wrk share loopback (use ROUNDS=5 for medians).
-# Needs wrk, cargo, node, bun, and optionally go. Usage: bench/run.sh [build], then bench/run.sh
+# Needs wrk, cargo, node, bun (1.5 or later for Hyper and Elysia), and optionally go.
+# Usage: bench/run.sh [build], then bench/run.sh
 set -eu
 cd "$(dirname "$0")"
 if [ "${1:-}" = build ]; then
@@ -11,6 +12,11 @@ if [ "${1:-}" = build ]; then
     if command -v go >/dev/null 2>&1; then
         (cd go && go build -o ../dist/bench-go .)
         (cd fiber && go build -o ../dist/bench-fiber .)
+    fi
+    if bun compile --help >/dev/null 2>&1; then
+        (cd dist && ../node_modules/.bin/hyper add core --offline --force)
+        bun compile --production --trim hyper.ts --outfile dist/bench-hyper
+        bun build-elysia.ts
     fi
     blood build bench.main --release -o dist/bench
     exit
@@ -61,6 +67,12 @@ for _ in $(seq "$rounds"); do
     measure "Blood http.serve" dist/bench blood
     measure "Rust axum" axum/target/release/bench-axum
     measure "Moskito (16 workers)" dist/bench serve
+    if [ -x dist/bench-hyper ]; then
+        measure "Hyper (Bun AoT)" dist/bench-hyper
+    fi
+    if [ -x dist/bench-elysia ]; then
+        measure "Elysia 2 (Bun AoT)" dist/bench-elysia
+    fi
     if [ -x dist/bench-fiber ]; then
         measure "Go Fiber (fasthttp)" env GOMAXPROCS=1 dist/bench-fiber
     fi

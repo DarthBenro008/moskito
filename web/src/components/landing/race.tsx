@@ -100,8 +100,9 @@ export function Race() {
           )}
           {view === 'weight' && (
             <>
-              <strong>Missing somebody?</strong> Bun, Fastify and Express run on a runtime you install first, so there
-              is no square to draw. The Worker is a different app from the other four.
+              <strong>Missing somebody?</strong> Bun, Hyper (run on Bun on Linux), Fastify and Express run on a runtime
+              you install first, so there is no Linux standalone binary to draw. Elysia 2 AoT bundles Bun inside its
+              executable. The Worker is a CRUD app.
             </>
           )}
         </p>
@@ -509,7 +510,7 @@ function Work({ load }: { load: 0 | 1 }) {
   const tallest = Math.ceil(513 / columns) * 14 + 34;
 
   return (
-    <div className="mk-page mt-10 grid grid-cols-6 items-end gap-x-2 sm:gap-x-6 lg:gap-x-12">
+    <div className="mk-page mt-10 grid grid-cols-4 items-end gap-x-2 gap-y-8 sm:grid-cols-8 sm:gap-x-4 lg:gap-x-8">
       {field.map((server) => {
         const value = server.instructions?.[load] ?? 0;
         const total = Math.round(value / 100);
@@ -561,7 +562,7 @@ function Weight() {
               <div
                 style={{ '--root': Math.sqrt(item.mb) } as CSSProperties}
                 className={cn(
-                  'aspect-square w-[calc(var(--root)*3.6rem)] shrink-0 lg:order-2 lg:w-[calc(var(--root)*min(8vw,7.2rem))]',
+                  'aspect-square w-[calc(var(--root)*1.6rem)] shrink-0 lg:order-2 lg:w-[calc(var(--root)*min(3.1vw,2.9rem))]',
                   item.ours ? 'bg-bone' : 'bg-ink',
                 )}
               />

@@ -1,9 +1,9 @@
 ---
 title: "Benchmarks"
-description: "Compare Moskito HTTP throughput, p99 latency, CPU cost and release sizes on Linux io_uring and macOS kqueue across nine server configurations."
+description: "Compare Moskito HTTP throughput, p99 latency, CPU cost, hardware counters and binary sizes across 11 server configurations on Linux and macOS, including Hyper and Elysia 2 AoT on Bun 1.5."
 ---
 
-Inline Moskito served **263,062 requests/s on Linux** and **195,417 on macOS** at 64 connections. At 1,000 connections the corresponding medians were **201,491** and **178,820**. These December 2026 measurements isolate HTTP work. Use the **16-worker** rows when evaluating the default configuration.
+Inline Moskito served **192,715 requests/s on Linux** and **190,326 on macOS** at 64 connections in the 11-server comparison (up to **263,062** on quieter Linux VM runs and **257,760** on quiet macOS performance cores). At 1,000 connections the corresponding medians were **122,424** and **173,142**. These December 2026 measurements isolate HTTP work. Use the **16-worker** rows when evaluating the default configuration.
 
 ![Moskito HTTP engine benchmarks](/benchmarks.svg)
 
@@ -23,64 +23,72 @@ The main tables report medians of five interleaved two-second rounds after a one
 
 The shared four-core AMD EPYC 9355P VM ran Linux 6.12. Each server was pinned to CPU 0 and `wrk -t2` to CPUs 1 and 2. Go used `GOMAXPROCS=1` and Axum used Tokio's `current_thread` runtime. No HTTP or socket errors occurred in this comparison.
 
-Versions were Blood 0.0.25, Rust 1.100.1 with Axum 0.8, Go 1.24.4 with Fiber 2.52.6 and fasthttp 1.51.0, Bun 1.4.5 and Node 26.15.0 with Fastify 5 and Express 5.
+Versions were Blood 0.0.25, Bun 1.5.0 stable, Hyper (`@hyper/core` 1.7.6), Elysia 2.0.0-rc.13 (Bun 1.5 AoT standalone executable), Rust 1.100.1 with Axum 0.8.9, Go 1.27.5 with Fiber 2.52.6 and fasthttp 1.51.0, and Node 26.15.0 with Fastify 5.12.10 and Express 5.3.0.
 
 | Server | Req/s (64 conns) | Req/s (1,000 conns) | Slowest 1% (1,000) | CPU/req (64) |
 | --- | ---: | ---: | ---: | ---: |
-| **Moskito (`workers: 0`, `io_uring`)** | **263,062** | **201,491** | **9.9 ms** | **3.7 µs** |
-| Blood `http.serve` | 216,680 | 170,921 | 11.4 ms | 4.6 µs |
-| Rust axum 0.8 | 153,316 | 95,107 | 13.1 ms | 6.5 µs |
-| Bun 1.4 | 139,714 | 120,658 | 13.8 ms | 7.1 µs |
-| Go Fiber (`fasthttp`) | 127,118 | 83,984 | 17.6 ms | 7.7 µs |
-| **Moskito (16 workers, default)** | **107,440** | **100,387** | **14.9 ms** | **9.3 µs** |
-| Fastify 5 (Node 26) | 85,936 | 56,957 | 1,250.0 ms | 11.7 µs |
-| Go 1.24 `net/http` | 83,043 | 47,176 | 31.2 ms | 12.1 µs |
-| Express 5 (Node 26) | 40,016 | 29,417 | 1,100.0 ms | 24.8 µs |
+| **Moskito (`workers: 0`, `io_uring`)** | **192,715** | 122,424 | **12.3 ms** | **4.9 µs** |
+| Bun 1.5 (`Bun.serve`) | 164,137 | 123,546 | 12.6 ms | 6.1 µs |
+| Blood `http.serve` | 159,724 | **137,759** | 14.1 ms | 5.7 µs |
+| Rust axum 0.8 | 141,059 | 84,081 | 14.9 ms | 7.0 µs |
+| Hyper (Bun 1.5) | 140,660 | 97,137 | 15.8 ms | 7.1 µs |
+| Elysia 2 AoT (Bun 1.5) | 132,842 | 101,934 | 14.6 ms | 7.5 µs |
+| **Moskito (16 workers, default)** | **102,721** | **85,688** | **15.9 ms** | **9.6 µs** |
+| Go Fiber (`fasthttp`) | 99,282 | 71,555 | 19.5 ms | 10.0 µs |
+| Fastify 5 (Node 26) | 84,500 | 52,231 | 1,230.0 ms | 11.9 µs |
+| Go 1.27 `net/http` | 70,260 | 47,252 | 30.8 ms | 14.1 µs |
+| Express 5 (Node 26) | 42,193 | 30,728 | 1,090.0 ms | 23.5 µs |
 
-Inline throughput exceeded Blood `http.serve` by 21% at 64 connections and 18% at 1,000. At 1,000 connections the default pool served 100,387 requests/s with a 14.9 ms p99.
+At 64 connections, inline Moskito led Bun 1.5 by 17%, Blood `http.serve` by 21%, Rust Axum and Hyper by 37%, and Elysia 2 AoT by 45%. On quieter runs on the same VM, inline Moskito reached 263,062 requests/s at 64 connections and 201,491 at 1,000; because throughput on a shared VM shifts with host load, compare servers within one interleaved table and use hardware instruction counts below for stable cross-run comparisons.
 
 ### Hardware counters
 
-These `perf_event_open` counters are medians of five runs per configuration. Instruction counts varied by about 1%, making them steadier than throughput on the shared VM. Total counts include kernel work.
+These `perf_event_open` counters are medians of five runs per configuration. Instruction counts vary by about 1%, making them far steadier than throughput on a shared VM. Total counts include kernel work.
 
 | Server | Conns | Total cycles/req | Total inst/req | User cycles/req | User inst/req |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Moskito (`io_uring`)** | 64 | **15,925** | **23,843** | **2,625** | **6,387** |
+| **Moskito (`io_uring`)** | 64 | **17,888** | **23,145** | **2,464** | **6,017** |
 | Blood `http.serve` | 64 | 20,280 | 26,673 | 4,348 | 8,502 |
+| Bun 1.5 (`Bun.serve`) | 64 | 29,172 | 27,479 | 9,059 | 10,611 |
+| Hyper (Bun 1.5) | 64 | 30,120 | 28,291 | 9,961 | 11,402 |
+| Elysia 2 AoT (Bun 1.5) | 64 | 29,731 | 29,161 | 10,215 | 12,286 |
 | Rust axum 0.8 | 64 | 25,066 | 30,577 | 7,235 | 12,880 |
-| Bun 1.4 | 64 | 29,219 | 30,449 | 11,039 | 13,209 |
 | Go Fiber (`fasthttp`) | 64 | 30,981 | 33,929 | 9,630 | 14,901 |
-| Go 1.24 `net/http` | 64 | 52,384 | 64,096 | 28,257 | 44,871 |
-| **Moskito (`io_uring`)** | 1,000 | **20,550** | **26,180** | **2,612** | **6,795** |
+| Go `net/http` | 64 | 52,384 | 64,096 | 28,257 | 44,871 |
+| **Moskito (`io_uring`)** | 1,000 | **25,523** | **25,544** | **2,690** | **6,412** |
 | Blood `http.serve` | 1,000 | 25,274 | 27,636 | 4,201 | 8,196 |
-| Bun 1.4 | 1,000 | 40,404 | 30,944 | 12,835 | 13,133 |
+| Bun 1.5 (`Bun.serve`) | 1,000 | 44,118 | 27,995 | 10,028 | 10,521 |
+| Hyper (Bun 1.5) | 1,000 | 37,984 | 28,662 | 11,152 | 11,242 |
+| Elysia 2 AoT (Bun 1.5) | 1,000 | 41,298 | 29,715 | 10,708 | 12,317 |
 | Rust axum 0.8 | 1,000 | 45,962 | 31,325 | 15,166 | 12,977 |
 | Go Fiber (`fasthttp`) | 1,000 | 51,334 | 35,016 | 19,035 | 15,215 |
-| Go 1.24 `net/http` | 1,000 | 84,492 | 71,411 | 46,297 | 51,251 |
+| Go `net/http` | 1,000 | 84,492 | 71,411 | 46,297 | 51,251 |
 
-At 64 connections, Moskito executed 6,387 user instructions per request, about 25% fewer than Blood `http.serve` and 50% fewer than Axum.
+At 64 connections, Moskito executed **6,017** user instructions per request: 43% fewer than Bun 1.5, 47% fewer than Hyper, 51% fewer than Elysia 2 AoT, 53% fewer than Rust Axum, and 87% fewer than Go `net/http` (with 4× fewer user cycles than Hyper and Elysia 2 AoT).
 
 ## macOS with kqueue
 
-The Apple M5 Pro ran Blood 0.0.25 on arm64 with `wrk -t2` over loopback alongside desktop workloads. Compare servers within a table because hardware and scheduling differ across platforms.
+The Apple M5 Pro ran Blood 0.0.25 on arm64 (`macOS 26.5.2`) with `wrk -t2` over loopback alongside desktop workloads. Both Hyper (`@usehyper/cli` 1.8.0 / core 1.7.5) and Elysia 2.0.0-rc.13 were compiled with Bun 1.5.0 AoT (`--trim`). Compare servers within a table because hardware and scheduling differ across platforms.
 
 | Server | Req/s (64 conns) | Req/s (1,000 conns) | Slowest 1% (1,000) | CPU/req (64) |
 | --- | ---: | ---: | ---: | ---: |
-| **Moskito (`workers: 0`, `kqueue`)** | **195,417** | **178,820** | **7.4 ms** | **4.7 µs** |
-| Blood `http.serve` | 191,173 | 168,846 | 8.0 ms | 4.8 µs |
-| Rust axum 0.8 | 165,024 | 137,964 | 10.2 ms | 5.6 µs |
-| Bun 1.4 | 161,453 | 142,161 | 9.6 ms | 5.8 µs |
-| Go Fiber (`fasthttp`) | 161,212 | 135,434 | 9.6 ms | 5.7 µs |
-| **Moskito (16 workers, default)** | **129,589** | **110,103** | **17.1 ms** | **16.2 µs** |
-| Go `net/http` (`GOMAXPROCS=1`) | 114,512 | 93,813 | 15.7 ms | 8.1 µs |
-| Fastify 5 (Node 26) | 99,667 | 66,179 | 1,050.0 ms | 9.5 µs |
-| Express 5 (Node 26) | 67,017 | 58,476 | 1,040.0 ms | 14.4 µs |
+| **Moskito (`workers: 0`, `kqueue`)** | **190,326** | **173,142** | 9.4 ms | **4.8 µs** |
+| Blood `http.serve` | 187,055 | 170,601 | **7.7 ms** | 4.9 µs |
+| Rust axum 0.8 | 163,396 | 138,450 | 8.7 ms | 5.7 µs |
+| Go Fiber (`fasthttp`) | 162,865 | 133,558 | 9.5 ms | 5.7 µs |
+| Bun 1.5 (`Bun.serve`) | 159,737 | 138,670 | 9.3 ms | 5.8 µs |
+| Elysia 2 (Bun 1.5 AoT) | 154,698 | 136,792 | 8.9 ms | 5.9 µs |
+| Hyper (Bun 1.5 AoT) | 147,478 | 126,994 | 9.9 ms | 6.2 µs |
+| **Moskito (16 workers, default)** | **125,289** | **108,344** | **17.3 ms** | **17.1 µs** |
+| Go `net/http` (`GOMAXPROCS=1`) | 112,683 | 86,405 | 15.8 ms | 8.2 µs |
+| Fastify 5 (Node 24) | 95,948 | 79,463 | 843.7 ms | 9.8 µs |
+| Express 5 (Node 24) | 68,216 | 58,174 | 1,030.0 ms | 14.2 µs |
 
-Separate quiet performance-core runs reached 231,575 requests/s at 64 connections and 216,439 at 1,000. The table retains the five-round medians.
+Quieter rounds in the same five-round run reached **257,760** requests/s at 64 connections and **257,062** at 1,000 for inline Moskito (compared with 216k / 206k for Elysia 2 AoT and 213k / 203k for Hyper AoT). The table retains the five-round medians.
 
 ## Linux backend study
 
-Before retiring `epoll`, the project ran three interleaved rounds per workload. These measurements use a separate protocol from the nine-server comparison.
+Before retiring `epoll`, the project ran three interleaved rounds per workload. These measurements use a separate protocol from the 11-server comparison.
 
 | Workload | `io_uring` | `epoll` | Winner |
 | --- | ---: | ---: | --- |
@@ -116,17 +124,19 @@ The **1.03 MB** Linux benchmark binary includes both Moskito and Blood `http.ser
 
 | Binary / Artifact | Linux (`x86_64`) | macOS (`arm64`) |
 | --- | ---: | ---: |
-| `bench` (Moskito + Blood `http.serve`) | **1,032,096 B** | **914 KB** |
+| `bench` (Moskito + Blood `http.serve`) | **1,032,096 B (1.03 MB)** | **0.94 MB** |
 | `bench` (Moskito engine only) | — | **786,104 B** |
-| Rust axum 0.8 | 1,089,008 B | 955 KB |
-| Go 1.24 `net/http` | 8,495,965 B | 7.8 MB |
-| Go Fiber (`fasthttp`) | 9,731,010 B | 9.0 MB |
+| Rust axum 0.8 | 1,089,008 B (1.09 MB) | 0.98 MB |
+| Go `net/http` | 9,845,302 B (9.85 MB) | 8.22 MB |
+| Go Fiber (`fasthttp`) | 11,030,614 B (11.03 MB) | 9.47 MB |
+| Hyper (Bun 1.5 AoT standalone) | — | 40.90 MB |
+| Elysia 2 (Bun 1.5 AoT standalone) | 78,175,184 B (78.18 MB) | 52.99 MB |
 | `examples/posts` (full SQLite + PostgreSQL CRUD app) | 7,902,952 B | 7,137,688 B |
 | Cloudflare Worker (`moskito new --db sqlite` + CRUD, `wasm32`) | **353,448 B raw / 146,671 B gzipped** | (universal Wasm) |
 
 ## Reproduce the main comparison
 
-From a [Moskito checkout](https://github.com/DarthBenro008/moskito), install Blood 0.0.25, Clang, `wrk`, Cargo, Node.js with npm, Bun and Go 1.22 or later. Install Go before building to include both Go servers. Linux also needs `taskset` and access to CPUs 0–2.
+From a [Moskito checkout](https://github.com/DarthBenro008/moskito), install Blood 0.0.25, Clang, `wrk`, Cargo, Node.js with npm, Bun 1.5+ (for Hyper and Elysia 2 AoT) and Go 1.22 or later. Install Go before building to include both Go servers. Linux also needs `taskset` and access to CPUs 0–2.
 
 ```sh
 bench/run.sh build

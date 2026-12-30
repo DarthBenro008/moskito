@@ -83,15 +83,17 @@ One typed JSON route (`GET /posts/{id}`), each server on one CPU core (`GOMAXPRO
 
 | Server | Linux `io_uring` (64 / 1k conns) | Linux CPU / user inst | macOS `kqueue` (64 / 1k conns) | Binary (Linux) |
 | --- | ---: | ---: | ---: | ---: |
-| **Moskito (`workers: 0`)** | **263k / 201k** | **3.7 µs / 6.4k** | **195k / 179k** | **1.03 MB** |
-| Blood `http.serve` | 217k / 171k | 4.6 µs / 8.5k | 191k / 169k | — |
-| Rust axum 0.8 | 153k / 95k | 6.5 µs / 12.9k | 165k / 138k | 1.09 MB |
-| Bun 1.4 | 140k / 121k | 7.1 µs / 13.2k | 161k / 142k | — |
-| Go Fiber (`fasthttp`) | 127k / 84k | 7.7 µs / 14.9k | 161k / 135k | 9.73 MB |
-| **Moskito (16 workers, default)** | **107k / 100k** | **9.3 µs / —** | **130k / 110k** | **1.03 MB** |
-| Fastify 5 (Node 26) | 86k / 57k | 11.7 µs / — | 100k / 66k | — |
-| Go 1.24 `net/http` | 83k / 47k | 12.1 µs / 44.9k | 115k / 94k | 8.50 MB |
-| Express 5 (Node 26) | 40k / 29k | 24.8 µs / — | 67k / 58k | — |
+| **Moskito (`workers: 0`)** | **193k / 122k** | **4.9 µs / 6.0k** | **190k / 173k** | **1.03 MB** |
+| Bun 1.5 (`Bun.serve`) | 164k / 124k | 6.1 µs / 10.6k | 160k / 139k | — |
+| Blood `http.serve` | 160k / 138k | 5.7 µs / 8.5k | 187k / 171k | — |
+| Rust axum 0.8 | 141k / 84k | 7.0 µs / 12.9k | 163k / 138k | 1.09 MB |
+| Hyper (Bun 1.5) | 141k / 97k | 7.1 µs / 11.4k | 147k / 127k | — |
+| Elysia 2 AoT (Bun 1.5) | 133k / 102k | 7.5 µs / 12.3k | 155k / 137k | 78.2 MB |
+| **Moskito (16 workers, default)** | **103k / 86k** | **9.6 µs / —** | **125k / 108k** | **1.03 MB** |
+| Go Fiber (`fasthttp`) | 99k / 72k | 10.0 µs / 14.9k | 163k / 134k | 11.0 MB |
+| Fastify 5 (Node 26) | 85k / 52k | 11.9 µs / — | 96k / 79k | — |
+| Go 1.27 `net/http` | 70k / 47k | 14.1 µs / 44.9k | 113k / 86k | 9.85 MB |
+| Express 5 (Node 26) | 42k / 31k | 23.5 µs / — | 68k / 58k | — |
 
 Linux runs on a shared 4-core VM (AMD EPYC 9355P, Linux 6.12); macOS runs on an Apple M5 Pro alongside desktop workloads (December 2026). Logging and databases are off everywhere — in a real app your queries will cost more than any of these servers. By default `moskito.serve` runs handlers on 16 worker threads so a slow query never stalls other clients; pass `.{ workers: 0 }` when handlers never block.
 
